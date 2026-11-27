@@ -4,12 +4,13 @@ GET  /workspaces/{id}/approvals               list approvals, newest first (?sta
 GET  /workspaces/{id}/approvals/{approval_id} one approval; the tool input is shown only to people who can decide.
 POST /workspaces/{id}/approvals/{approval_id}/approve | /reject   decide (needs approval:decide; never the requester; never an agent).
 GET  /workspaces/{id}/activity                the workspace audit trail (needs audit:read), fixed fields only.
+POST /workspaces/{id}/activity/export         C7: the trail for a UTC date range (needs audit:read), up to 5000 rows; the export is itself recorded.
 
 People who cannot decide see only approvals they requested themselves, without the tool input. Another workspace's
 rows are never reachable (a plain 404). Deciding does not run anything: the run or plan that asked continues from
 its own screen, and the kernel re-checks the approval and the exact approved input before it acts.
 """
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.identity.context import WorkspaceContext, get_workspace_context, require_permission
 from app.kernel import errors as ke
+from app.kernel.audit import record_event
 from app.kernel.approvals import DECIDE_PERMISSION, ApprovalService
 from app.kernel.policy_store import session_policy_provider
 from app.models.enums import ApprovalStatus
@@ -151,3 +153,48 @@ def activity(limit: int = Query(50, ge=1, le=200), event_type: Optional[str] = Q
                           details={k: (e.payload or {}).get(k) for k in _SAFE_PAYLOAD_KEYS
                                    if isinstance((e.payload or {}).get(k), (str, int, bool))})
             for e in rows]
+
+
+EXPORT_MAX_ROWS = 5000
+EXPORT_MAX_DAYS = 366
+
+
+class ExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: Optional[date] = None            # first UTC day included
+    end: Optional[date] = None              # last UTC day included
+    event_type: Optional[str] = Field(None, max_length=64)
+
+
+class ExportResult(BaseModel):
+    events: List[ActivityEvent]
+    count: int
+    truncated: bool                         # more rows matched than the cap; narrow the dates to get the rest
+
+
+@router.post("/activity/export", response_model=ExportResult)
+def export_activity(body: ExportRequest, ctx: WorkspaceContext = Depends(require_permission("audit:read")), db: Session = Depends(get_db)):
+    """Same fixed fields as /activity, filtered by UTC dates. Reading the trail in bulk is itself written to the trail (counts and dates only)."""
+    if body.start and body.end:
+        if body.end < body.start:
+            raise HTTPException(422, {"code": "invalid_range", "message": "The end date must not be before the start date."})
+        if (body.end - body.start).days >= EXPORT_MAX_DAYS:
+            raise HTTPException(422, {"code": "range_too_long", "message": "Choose a range of at most one year."})
+    q = select(SystemEvent).where(SystemEvent.workspace_id == ctx.workspace.id)
+    if body.start:
+        q = q.where(SystemEvent.created_at >= datetime.combine(body.start, time.min, tzinfo=timezone.utc))
+    if body.end:
+        q = q.where(SystemEvent.created_at < datetime.combine(body.end + timedelta(days=1), time.min, tzinfo=timezone.utc))
+    if body.event_type:
+        q = q.where(SystemEvent.event_type == body.event_type)
+    rows = list(db.scalars(q.order_by(SystemEvent.created_at.desc(), SystemEvent.id).limit(EXPORT_MAX_ROWS + 1)))
+    truncated = len(rows) > EXPORT_MAX_ROWS
+    rows = rows[:EXPORT_MAX_ROWS]
+    record_event(db, workspace_id=ctx.workspace.id, event_type="audit.exported", actor=ctx.user.id,
+                 payload={"rows": len(rows), "truncated": truncated, "start": body.start.isoformat() if body.start else None,
+                          "end": body.end.isoformat() if body.end else None, "filtered": bool(body.event_type)})
+    db.commit()
+    return ExportResult(count=len(rows), truncated=truncated, events=[
+        ActivityEvent(id=e.id, event_type=e.event_type, actor=e.actor, execution_id=e.execution_id, created_at=e.created_at,
+                      details={k: (e.payload or {}).get(k) for k in _SAFE_PAYLOAD_KEYS if isinstance((e.payload or {}).get(k), (str, int, bool))})
+        for e in rows])

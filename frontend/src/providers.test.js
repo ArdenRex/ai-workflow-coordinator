@@ -1,4 +1,4 @@
-import { buildConnection, statusOf, PROVIDERS } from "./providers";
+import { buildConnection, statusOf, PROVIDERS, BASIC_PROVIDER_IDS, ADVANCED_PROVIDER_IDS, aiStatusText } from "./providers";
 
 const ok = { name: "Company Slack", base_url: "https://slack.com/api", secret: "xoxb-123", allow_write: false };
 
@@ -42,4 +42,18 @@ test("status labels", () => {
   expect(statusOf({ is_active: true, last_test_ok: true }).tone).toBe("ok");
   expect(statusOf({ is_active: true, last_test_ok: false }).tone).toBe("bad");
   expect(statusOf({ is_active: true, last_test_ok: null }).text).toBe("Not tested");
+});
+
+test("the AI model is advanced: not in the everyday list, still available for companies with their own key", () => {
+  expect(BASIC_PROVIDER_IDS).not.toContain("llm");
+  expect(BASIC_PROVIDER_IDS).toContain("slack");
+  expect(ADVANCED_PROVIDER_IDS).toEqual(["llm"]);
+});
+
+test("AI status is shown as one plain sentence", () => {
+  expect(aiStatusText({ source: "platform", ready: true }).text).toMatch(/nothing to set up/);
+  expect(aiStatusText({ source: "workspace", ready: true }).text).toMatch(/own AI/);
+  const bad = aiStatusText({ source: "unavailable", ready: false });
+  expect(bad.tone).toBe("bad"); expect(bad.text).toMatch(/administrator/);
+  expect(aiStatusText(null)).toBe("");
 });

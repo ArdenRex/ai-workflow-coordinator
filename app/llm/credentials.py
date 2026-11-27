@@ -18,6 +18,7 @@ from app.llm.base import LLMProvider
 from app.llm.errors import LLMConfigError, LLMError
 from app.llm.openai_compatible import OpenAICompatibleProvider
 from app.llm.registry import build_provider
+from app.llm import usage as llm_usage
 from app.llm.service import LLMService
 from app.llm.types import LLMRequest, Message, MessageRole
 from app.models.credentials import Credential
@@ -71,12 +72,28 @@ def resolve_provider(db: Session, settings: Settings, workspace_id: str, **kw) -
     return _build(creds[0].config, secret, settings, **kw)
 
 
+def ai_source(db: Session, settings: Settings, workspace_id: str) -> str:
+    """Where this workspace's AI comes from: \"workspace\" (own key), \"platform\" (provided by the
+    operator, the default) or \"unavailable\" (nothing usable). Reads config only: no network call,
+    no secret is decrypted, and only the requested workspace is looked at."""
+    n = db.scalars(select(Credential.id).where(
+        Credential.workspace_id == workspace_id, Credential.provider == LLM_CREDENTIAL_PROVIDER,
+        Credential.is_active.is_(True))).all()
+    if n:
+        return "workspace"
+    try:
+        build_provider(settings).close()
+    except LLMError:
+        return "unavailable"
+    return "platform"
+
+
 @contextmanager
 def workspace_llm(db: Session, settings: Settings, workspace_id: str, **kw) -> Iterator[LLMService]:
     """Yields an LLMService bound to the workspace's provider; always closes the HTTP client."""
     provider = resolve_provider(db, settings, workspace_id, **kw)
     try:
-        yield LLMService(db, provider, settings)
+        yield LLMService(db, provider, settings, source=llm_usage.source_for(db, workspace_id))
     finally:
         provider.close()
 

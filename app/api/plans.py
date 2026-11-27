@@ -4,6 +4,8 @@ POST /plans         decompose a goal into a plan, store it, optionally run it no
 POST /plans/{id}/run  run or continue a stored plan. Instructions are never stored, so the caller sends the goal and
                       the steps again; both must match the stored digests. Call it again after approvals are decided.
 GET  /plans[/{id}]  read plans: users see their own, admins (agent:manage) see all in the workspace.
+GET  /plans/{id}/results  what the plan produced (the stored output of its finished steps). Creator only, never an admin;
+                      audited, and never cached. See app/orchestration/results.py.
 POST /plans/{id}/cancel  cancels the plan and every linked run (creator or admin).
 Responses carry ids, states, fixed codes and counters only. The one exception is the proposed plan returned by
 POST /plans to the user who asked for it (so they can review and run it): it contains the model's step instructions.
@@ -12,8 +14,8 @@ A plan the caller cannot see is a plain 404. Runs are synchronous (background ex
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -26,6 +28,7 @@ from app.api.agent_runs import get_agent_registry
 from app.api.ai import _http as llm_http
 from app.api.ai import get_tool_registry
 from app.config import Settings, get_settings
+from app.orchestration.templates import TEMPLATES, template_list, title_for
 from app.database import get_db
 from app.kernel.policy_store import session_policy_provider
 from app.identity.context import WorkspaceContext, require_permission
@@ -39,6 +42,8 @@ from app.orchestration import errors as oe
 from app.orchestration.aggregate import summarize
 from app.orchestration.decompose import DecomposeStatus, GoalDecomposer
 from app.orchestration.orchestrator import PlanOrchestrator
+from app.kernel.audit import record_event
+from app.orchestration.results import step_results
 from app.orchestration.plan import (HARD_MAX_STEPS, MAX_DEPENDENCIES, MAX_INSTRUCTION_CHARS, ExecutionPlan,
                                     PlanStep)
 from app.orchestration.store import PlanService
@@ -65,7 +70,14 @@ class CreatePlanRequest(BaseModel):
     goal: str = Field(min_length=1, max_length=MAX_GOAL_CHARS)
     idempotency_key: Optional[str] = Field(default=None, min_length=1, max_length=128)
     execute: bool = False
+    template: Optional[str] = Field(default=None, max_length=32)   # a ready-made goal's key; the goal must be its fixed text
     _goal = field_validator("goal")(_goal_not_blank)
+
+    @model_validator(mode="after")
+    def _template_matches(self):
+        if self.template is not None and (self.template not in TEMPLATES or self.goal.strip() != TEMPLATES[self.template]["goal"]):
+            raise ValueError("Unknown ready-made task")
+        return self
 
 
 class RunPlanRequest(BaseModel):
@@ -98,6 +110,8 @@ class PlanView(BaseModel):
     status: PlanStatus
     requested_by: str
     goal_chars: int
+    template_key: Optional[str] = None
+    title: Optional[str] = None            # the ready-made task's fixed title, or null for a custom goal
     step_count: int
     cancel_requested: bool
     error_code: Optional[str]
@@ -109,7 +123,8 @@ class PlanView(BaseModel):
 
     @classmethod
     def of(cls, p: PlanRecord, steps: Optional[List[PlanStepRecord]] = None, pending: Optional[Dict[str, str]] = None):
-        v = cls(**{k: getattr(p, k) for k in cls.model_fields if k not in ("steps", "summary")})
+        v = cls(**{k: getattr(p, k) for k in cls.model_fields if k not in ("steps", "summary", "title")})
+        v.title = title_for(p.template_key)
         if steps is not None:
             v.steps = [StepView.of(s) for s in steps]
             v.summary = summarize(p.status, steps, pending)
@@ -132,6 +147,25 @@ class CreatePlanResponse(BaseModel):
     plan: Optional[PlanView] = None
     proposed_steps: Optional[List[ProposedStep]] = None    # for the requester to review and send back to /run
     drive_state: Optional[str] = None
+
+
+class StepResultView(BaseModel):
+    step: str
+    agent_id: str
+    status: StepState
+    outcome: Optional[str] = None
+    tool_id: Optional[str] = None
+    kind: Optional[str] = None             # attention | changes | meetings | opportunities, or null (shown as plain fields)
+    finished_at: Optional[datetime] = None
+    output: Optional[Dict[str, Any]] = None
+    truncated: bool = False                # the output was too large to return
+
+
+class PlanResults(BaseModel):
+    plan_id: str
+    status: PlanStatus
+    title: Optional[str] = None
+    results: List[StepResultView]
 
 
 class RunPlanResponse(BaseModel):
@@ -176,6 +210,12 @@ def _view(db: Session, plans: PlanService, principal, rec: PlanRecord) -> PlanVi
     return PlanView.of(rec, steps, pending)
 
 
+@router.get("/templates")
+def templates(ctx: WorkspaceContext = Depends(require_permission("agent:run"))):
+    """Ready-made goals (fixed server-side wording). Registered before /{plan_id} so it is never read as an id."""
+    return template_list()
+
+
 @router.post("", response_model=CreatePlanResponse)
 def create_plan(body: CreatePlanRequest, ctx: WorkspaceContext = Depends(require_permission("agent:run")),
                 db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
@@ -188,7 +228,7 @@ def create_plan(body: CreatePlanRequest, ctx: WorkspaceContext = Depends(require
             if result.status != DecomposeStatus.PLANNED:
                 return CreatePlanResponse(decomposition=result.status.value, reason=result.reason, message=result.message,
                                           missing_information=result.missing_information, attempts=result.attempts)
-            rec = plans.create(user, body.goal, result.plan, idempotency_key=body.idempotency_key)
+            rec = plans.create(user, body.goal, result.plan, idempotency_key=body.idempotency_key, template_key=body.template)
             drive_state = None
             if body.execute:
                 out = _orch(db, settings, agents, tools, llm).drive(user, rec.id, body.goal, result.plan)
@@ -246,6 +286,27 @@ def get_plan(plan_id: str, ctx: WorkspaceContext = Depends(require_permission("a
         return _view(db, plans, user, plans.get(user, plan_id))
     except oe.OrchestrationError as exc:
         raise _http(exc)
+
+
+@router.get("/{plan_id}/results", response_model=PlanResults)
+def plan_results(plan_id: str, response: Response, ctx: WorkspaceContext = Depends(require_permission("agent:run")),
+                 db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
+                 agents: AgentRegistry = Depends(get_agent_registry)):
+    """The stored output of the plan's finished steps. Only the person who created the plan may read it (an admin may see
+    that the plan exists, but not what it produced). Reading is recorded in the audit trail (ids and a count only)."""
+    user, plans = ctx.principal(), _plans(db, settings, agents)
+    try:
+        rec = plans.get(user, plan_id)
+        if rec.requested_by != user.user_id:
+            raise oe.PlanNotFoundError("Plan not found")
+        rows = step_results(db, user, plans.steps(user, plan_id))
+    except oe.OrchestrationError as exc:
+        raise _http(exc)
+    record_event(db, workspace_id=rec.workspace_id, event_type="orchestration.results_read", actor=user.user_id,
+                 payload={"plan_id": rec.id, "steps_with_output": sum(1 for r in rows if r["output"] is not None)})
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return PlanResults(plan_id=rec.id, status=rec.status, title=title_for(rec.template_key), results=rows)
 
 
 @router.post("/{plan_id}/cancel", response_model=PlanView)

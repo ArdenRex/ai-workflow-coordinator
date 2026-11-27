@@ -9,7 +9,7 @@ from tests.route_discovery import api_routes
 from tests.test_isolation import _call, world  # noqa: F401
 
 # The ONLY operations reachable without a token. Adding a public route means editing this list on purpose.
-PUBLIC = {("POST", "/auth/register"), ("POST", "/auth/login"), ("GET", "/health"), ("GET", "/ready")}
+PUBLIC = {("POST", "/billing/polar/webhook"), ("POST", "/auth/register"), ("POST", "/auth/login"), ("POST", "/auth/forgot-password"), ("POST", "/auth/reset-password"), ("POST", "/auth/verify-email"), ("POST", "/auth/login/mfa"), ("GET", "/health"), ("GET", "/health/worker"), ("GET", "/ready")}
 
 
 def test_only_the_listed_operations_are_public(client, app):

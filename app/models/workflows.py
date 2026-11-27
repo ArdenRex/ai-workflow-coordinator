@@ -121,6 +121,7 @@ class WorkflowScheduleRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Index("ix_wf_schedules_due", "enabled", "next_fire_at"),
         CheckConstraint("interval_seconds >= 60", name="interval_valid"),
         CheckConstraint("fired_count >= 0 AND skipped_count >= 0", name="counts_valid"),
+        CheckConstraint("(weekdays IS NULL AND time_of_day IS NULL AND timezone IS NULL) OR (weekdays BETWEEN 1 AND 127 AND time_of_day BETWEEN 0 AND 1439 AND timezone IS NOT NULL)", name="calendar_valid"),
     )
 
     workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
@@ -133,3 +134,7 @@ class WorkflowScheduleRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     fired_count: Mapped[int] = mapped_column(Integer, default=0)
     skipped_count: Mapped[int] = mapped_column(Integer, default=0)
     disabled_reason: Mapped[Optional[str]] = mapped_column(String(32))
+    # C8: all three set = a weekday and time-of-day schedule (interval_seconds is then only the workflow's declared anchor, 86400); all null = a plain interval.
+    weekdays: Mapped[Optional[int]] = mapped_column(Integer)          # bit 0 = Monday ... bit 6 = Sunday
+    time_of_day: Mapped[Optional[int]] = mapped_column(Integer)       # minutes after midnight, local time
+    timezone: Mapped[Optional[str]] = mapped_column(String(64))       # IANA name

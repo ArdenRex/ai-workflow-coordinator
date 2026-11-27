@@ -16,7 +16,7 @@ Work through this top to bottom before the first customer. Each line names the s
 - Proof: `tests/test_production_config.py`, `tests/test_config.py`.
 
 ## 2. Database
-- Run `alembic upgrade head` (current head `0020`) **before** starting the new version. The container does this on start.
+- Run `alembic upgrade head` (current head `0035`) **before** starting the new version. The container does this on start.
 - **UNTESTED HERE:** run it once on a scratch PostgreSQL database; then `alembic check` (must report no drift). Steps: docs/POSTGRES.md.
 - The app sets every PostgreSQL connection to UTC. Do not override.
 
@@ -28,7 +28,7 @@ Work through this top to bottom before the first customer. Each line names the s
 - Run more than one process only after moving the throttle counters to shared storage (they are per process today).
 
 ## 4. Backups and recovery
-- Take backups on a schedule (docs/BACKUP.md). SQLite tooling is tested; PostgreSQL uses `pg_dump` / `pg_restore`: **UNTESTED HERE**. Do one full restore drill into a scratch database and confirm `alembic current` shows `0020` and a login works.
+- Take backups on a schedule (docs/BACKUP.md). SQLite tooling is tested; PostgreSQL uses `pg_dump` / `pg_restore`: **UNTESTED HERE**. Do one full restore drill into a scratch database and confirm `alembic current` shows `0024` and a login works.
 - Store the `APP_SECRET_KEY` copy separately from the backups.
 
 ## 5. Monitoring

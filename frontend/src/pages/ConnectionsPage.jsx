@@ -1,15 +1,38 @@
+import PageHelp from "../components/PageHelp";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { useWorkspace } from "../auth/WorkspaceContext";
 import PasswordInput from "../components/PasswordInput";
-import { buildConnection, PROVIDERS, PROVIDER_IDS, statusOf } from "../providers";
+import { connectBanner, goTo } from "../oauth";
+import { ADVANCED_PROVIDER_IDS, aiStatusText, BASIC_PROVIDER_IDS, buildConnection, PROVIDERS, statusOf } from "../providers";
 
 const EMPTY = { name: "", base_url: "", secret: "", allow_write: false };
 const when = (s) => (s ? new Date(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`).toLocaleString() : "never");
 
-function AddForm({ wsId, onDone }) {
-  const [provider, setProvider] = useState("slack");
-  const [form, setForm] = useState({ ...EMPTY, base_url: PROVIDERS.slack.base });
+function OneClick({ wsId, providers }) {
+  const [allowWrite, setAllowWrite] = useState(false); const [busy, setBusy] = useState(""); const [err, setErr] = useState("");
+  async function go(id) {
+    setBusy(id); setErr("");
+    try { goTo((await api.oauthStart(wsId, { provider: id, allow_write: allowWrite })).authorize_url); }
+    catch (e) { setErr(e.message); setBusy(""); }
+  }
+  return (
+    <div className="card">
+      <h2>Connect with one click</h2>
+      <p className="hint">You sign in on the provider's own page. Aceden never sees your password, and you can disconnect at any time.</p>
+      <div className="acts" style={{ marginTop: 8, flexWrap: "wrap" }}>
+        {providers.map((p) => <button key={p.provider} type="button" className="btn-s" disabled={!!busy} onClick={() => go(p.provider)}>{busy === p.provider ? "Opening…" : `Connect ${p.label}`}</button>)}
+      </div>
+      <label className="check" style={{ marginTop: 10 }}><input type="checkbox" checked={allowWrite} onChange={(e) => setAllowWrite(e.target.checked)} />
+        Also let the AI make changes, such as sending or creating things. Off by default. Each action still needs the approvals you set.</label>
+      {err && <div className="msg err" role="alert">{err}</div>}
+    </div>
+  );
+}
+
+function AddForm({ wsId, onDone, ids = BASIC_PROVIDER_IDS, title = "Connect a system" }) {
+  const [provider, setProvider] = useState(ids[0]);
+  const [form, setForm] = useState({ ...EMPTY, base_url: PROVIDERS[ids[0]].base });
   const [busy, setBusy] = useState(false); const [err, setErr] = useState("");
   const p = PROVIDERS[provider];
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
@@ -23,11 +46,12 @@ function AddForm({ wsId, onDone }) {
   }
   return (
     <form className="card" onSubmit={submit} autoComplete="off">
-      <h2>Connect a system</h2>
+      <h2>{title}</h2>
       <p className="hint">Your secret is encrypted on the server and is never shown again.</p>
+      {p.help && <p className="hint">{p.help}</p>}
       <label className="f" htmlFor="prov">System</label>
       <select id="prov" className="auth-input" value={provider} onChange={pick}>
-        {PROVIDER_IDS.map((id) => <option key={id} value={id}>{PROVIDERS[id].label} ({PROVIDERS[id].domain})</option>)}
+        {ids.map((id) => <option key={id} value={id}>{PROVIDERS[id].label} ({PROVIDERS[id].domain})</option>)}
       </select>
       <label className="f" htmlFor="cn">Connection name</label>
       <input id="cn" className="auth-input" value={form.name} onChange={set("name")} maxLength={64} placeholder="e.g. Company Slack" />
@@ -79,10 +103,21 @@ export default function ConnectionsPage() {
   const [items, setItems] = useState(null); const [err, setErr] = useState("");
   const load = useCallback(() => api.credentials(current.id).then(setItems).catch((e) => setErr(e.message)), [current.id]);
   useEffect(() => { setItems(null); setErr(""); load(); }, [load]);
+  const [ai, setAi] = useState(null);
+  const [banner, setBanner] = useState(() => connectBanner(window.location.search));
+  useEffect(() => { if (window.location.search) window.history.replaceState(null, "", window.location.pathname); }, []);
+  const canWrite = can("connection:write");
+  const [oneClick, setOneClick] = useState([]);
+  useEffect(() => { setOneClick([]); if (canWrite) api.oauthProviders(current.id).then((l) => setOneClick(l.filter((p) => p.available))).catch(() => setOneClick([])); }, [current.id, canWrite]);
+  const canAi = can("ai:use");
+  useEffect(() => { setAi(null); if (canAi) api.aiStatus(current.id).then(setAi).catch(() => setAi(null)); }, [current.id, items, canAi]);
+  const aiText = aiStatusText(ai);
   const active = (items || []).filter((c) => c.is_active), revoked = (items || []).filter((c) => !c.is_active);
   return (
     <>
       <h1>Connections</h1>
+      <PageHelp id="connections" />
+      {banner && <div className={`msg ${banner.tone}`} role="status">{banner.text} <button type="button" className="btn-s" onClick={() => setBanner(null)}>Dismiss</button></div>}
       <p style={{ color: "var(--text-2)" }}>The business systems the AI can see in <strong>{current.name}</strong>.</p>
       {err && <div className="msg err" role="alert">{err}</div>}
       {!items && !err && <p className="hint" style={{ marginTop: 16 }}>Loading…</p>}
@@ -93,7 +128,14 @@ export default function ConnectionsPage() {
             <tbody>{active.map((c) => <Row key={c.id} c={c} wsId={current.id} can={can} onChange={load} />)}</tbody></table>)}
         {revoked.length > 0 && <p className="hint" style={{ marginTop: 12 }}>{revoked.length} revoked connection{revoked.length > 1 ? "s" : ""} hidden.</p>}
       </div>)}
-      {can("connection:write") && <AddForm wsId={current.id} onDone={load} />}
+      {aiText && <p className={`msg ${aiText.tone === "ok" ? "ok" : "err"}`} role="status" style={{ marginTop: 16 }}>{aiText.text}</p>}
+      {canWrite && oneClick.length > 0 && <OneClick wsId={current.id} providers={oneClick} />}
+      {canWrite && <AddForm wsId={current.id} onDone={load} title={oneClick.length > 0 ? "Or connect with a key" : "Connect a system"} />}
+      {can("connection:write") && (<details style={{ marginTop: 16 }}>
+        <summary>Advanced: use your own AI</summary>
+        <p className="hint">Optional. Only needed if your company wants to use its own AI account instead of the one provided.</p>
+        <AddForm wsId={current.id} onDone={load} ids={ADVANCED_PROVIDER_IDS} title="Use your own AI" />
+      </details>)}
     </>
   );
 }

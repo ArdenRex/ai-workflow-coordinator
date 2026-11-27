@@ -39,11 +39,12 @@ MIN_TOKEN_AGE = 30.0              # a younger token that the API rejects is not 
 FAILURE_COOLDOWN = 30.0           # no new refresh attempt this long after a failed one
 MAX_TOKEN_RESPONSE_BYTES = 65_536
 BASE_SCOPES = frozenset({"openid", "email", "profile"})
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=\-]{8,4096}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=:\-]{8,4096}$")      # ":" appears in Asana tokens; still no whitespace or control characters
 
 
-def parse_oauth_secret(secret: str) -> Tuple[str, str, str]:
-    parts = secret.split(":")
+def parse_oauth_secret(secret: str, tail_may_contain_colon: bool = False) -> Tuple[str, str, str]:
+    """client_id:client_secret:refresh_token. Asana refresh tokens contain ":", so those connectors split only twice."""
+    parts = secret.split(":", 2) if tail_may_contain_colon else secret.split(":")
     if len(parts) != 3 or not all(p and len(p) <= MAX_SECRET_CHARS and " " not in p for p in parts):
         raise ConnectorConfigError("OAuth credentials must be client_id:client_secret:refresh_token")
     return parts[0], parts[1], parts[2]
@@ -181,12 +182,13 @@ class OAuthConnector(KitConnector, WriteGate):
     auth_kind = "bearer"
     allowed_scopes: FrozenSet[str] = frozenset()          # read-only scopes, always allowed
     write_scopes: FrozenSet[str] = frozenset()            # additionally allowed only when the connection has allow_write
+    secret_tail_has_colon = False                         # True where the refresh token itself may contain ":"
 
     def __init__(self, config: ConnectorConfig, *, allow_write: bool = False, token_url: str = DEFAULT_TOKEN_URL,
                  transport: Optional[httpx.BaseTransport] = None, clock: Callable[[], float] = time.monotonic, **kw):
         self.allow_write = allow_write
         super().__init__(config, transport=transport, **kw)        # validates the combined secret first
-        cid, csecret, refresh = parse_oauth_secret(self._secret)
+        cid, csecret, refresh = parse_oauth_secret(self._secret, self.secret_tail_has_colon)
         self._tokens = TokenManager(token_url=token_url, client_id=cid, client_secret=csecret, refresh_token=refresh,
                                     allowed_scopes=self.allowed_scopes | (self.write_scopes if allow_write else frozenset()),
                                     timeout=config.timeout_seconds,

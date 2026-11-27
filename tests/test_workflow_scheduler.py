@@ -212,7 +212,8 @@ def test_a_tick_that_lost_the_race_for_a_slot_changes_nothing(env, db_session):
     s = e.arm()
     e.w.clock.advance(hours=1)
     snap = SimpleNamespace(id=s.id, workspace_id=s.workspace_id, armed_by=s.armed_by, workflow_key=s.workflow_key,
-                           interval_seconds=s.interval_seconds, next_fire_at=s.next_fire_at, last_fired_at=None)
+                           interval_seconds=s.interval_seconds, next_fire_at=s.next_fire_at, last_fired_at=None,
+                           weekdays=None, time_of_day=None, timezone=None)
     assert e.scheduler.tick(drive=False).fired == 1                               # the winner
     from app.workflows.scheduler import TickResult
     loser = TickResult()

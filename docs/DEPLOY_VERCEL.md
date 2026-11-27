@@ -7,7 +7,7 @@ One repository, **two Vercel projects**. Both import the same GitHub repo; they 
 | Root Directory | `frontend` | `.` (repo root) |
 | Framework | Create React App (read from `frontend/vercel.json`) | Other (reads `vercel.json` and `api/index.py`) |
 | Build | `npm run build` | none (Python function) |
-| Ignored files | n/a | `.vercelignore` leaves out the frontend, tests, docs and migrations |
+| Ignored files | n/a | `.vercelignore` leaves out the frontend, tests, docs, migrations, scripts and container files |
 
 ## 1. Database (before anything else)
 The API needs PostgreSQL (Neon, Supabase or similar). SQLite is refused in production and Vercel's disk is read-only. Use the provider's **pooled** connection string. This must be a **new, separate database**, not the Coordinator's.
@@ -15,7 +15,7 @@ The API needs PostgreSQL (Neon, Supabase or similar). SQLite is refused in produ
 From your own machine, once, and after every release that adds a migration:
 ```
 DATABASE_URL=postgresql://... alembic upgrade head
-DATABASE_URL=postgresql://... alembic current        # must show 0020
+DATABASE_URL=postgresql://... alembic current        # must show 0035
 ```
 Vercel does not run migrations. If the schema is behind, login and logout fail with database errors.
 
@@ -33,7 +33,7 @@ python scripts/preflight.py https://<your-api-domain> --smoke --check-migrations
 
 ## Limits of running the API on Vercel (read before real customers)
 - **Login throttling is weaker.** Counters live in each function instance's memory, and Vercel runs many instances. Lockout after failed logins will not be reliable until the counters move to shared storage. Treat this as a launch risk.
-- **Nothing runs in the background.** Workflow schedules and event dispatch do not fire on their own. Drive them with a Vercel Cron call or a separate worker (not built).
+- **Nothing runs in the background on Vercel.** Recurring tasks are driven by the scheduler worker (`python -m app.workflows.ticker`, see docs/WORKFLOWS.md), which needs a host that can run a long-lived process (Railway, Fly, a VPS). Until it runs, tasks stay "Due" and the Recurring tasks page shows "Scheduler not running". The "Run due tasks now" button still works.
 - **Request time limit.** A function stops after `maxDuration` (60 s in `vercel.json`; your plan may cap it lower). A long AI plan run can be cut off.
 - **Cold starts** make the first request after idle slower.
 - **Not tested on Vercel here.** The entry point is tested only by importing it and calling `/health`; I could not deploy from the build sandbox.

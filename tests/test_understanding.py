@@ -312,3 +312,48 @@ def test_each_workspace_is_classified_with_its_own_model_key(api, monkeypatch):
     assert ask(client, hs["owner"], ws).status_code == 200
     assert ask(client, hs["outsider"], other).status_code == 200
     assert seen == ["Bearer sk-key-A-aaaa", "Bearer sk-key-B-bbbb"]
+
+
+# ------------------------------------------------------------------ U1: zero AI setup
+def _status(client, h, ws):
+    return client.get(f"/workspaces/{ws['id']}/ai/status", headers=h)
+
+
+def test_u1_platform_ai_is_used_without_any_user_setup(api):
+    client, hs, ws, script = api
+    r = _status(client, hs["member"], ws)
+    assert r.status_code == 200 and r.json() == {"source": "platform", "ready": True}
+    assert client.get(f"/workspaces/{ws['id']}/credentials", headers=hs["owner"]).json() == []
+
+
+def test_u1_status_follows_the_workspace_key_and_is_permission_checked(api):
+    client, hs, ws, script = api
+    r = client.post(f"/workspaces/{ws['id']}/credentials", headers=hs["owner"], json={
+        "provider": "llm", "name": "m", "secret": "sk-own-key-1234",
+        "config": {"base_url": "https://llm.example.test/v1", "model": "m"}})
+    assert r.status_code == 201, r.text
+    assert _status(client, hs["member"], ws).json() == {"source": "workspace", "ready": True}
+    assert "sk-own-key" not in _status(client, hs["member"], ws).text
+    assert _status(client, hs["viewer"], ws).status_code == 403
+    assert _status(client, hs["outsider"], ws).status_code == 404
+    assert client.get(f"/workspaces/{ws['id']}/ai/status").status_code == 401
+
+
+def test_u1_unavailable_when_no_platform_ai_is_configured(api, monkeypatch):
+    from app.llm.errors import LLMConfigError
+    client, hs, ws, script = api
+    def broken(settings, **kw):
+        raise LLMConfigError("not configured")
+    monkeypatch.setitem(llm_registry.PROVIDERS, "fake", broken)
+    assert _status(client, hs["member"], ws).json() == {"source": "unavailable", "ready": False}
+    r = ask(client, hs["member"], ws)
+    assert r.status_code == 502 and "contact your workspace administrator" in r.json()["detail"]
+
+
+def test_u1_other_workspaces_own_key_does_not_change_this_status(api):
+    client, hs, ws, script = api
+    other = mkws(client, hs["outsider"], "Other")
+    client.post(f"/workspaces/{other['id']}/credentials", headers=hs["outsider"], json={
+        "provider": "llm", "name": "m", "secret": "sk-other-key-99",
+        "config": {"base_url": "https://llm.example.test/v1", "model": "m"}})
+    assert _status(client, hs["member"], ws).json()["source"] == "platform"

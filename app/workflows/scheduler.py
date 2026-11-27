@@ -30,7 +30,7 @@ import logging
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -44,6 +44,7 @@ from app.kernel.permissions import Principal
 from app.models.enums import WorkflowRunStatus as R
 from app.models.identity import Membership, User, Workspace
 from app.models.workflows import WorkflowRunRecord, WorkflowScheduleRecord
+from app.workflows import calendars as cal
 from app.workflows.definition import ScheduleTrigger
 from app.workflows.engine import WorkflowEngine
 from app.workflows.errors import (InvalidWorkflowError, InvalidWorkflowRequestError, WorkflowConflictError,
@@ -85,26 +86,51 @@ class TickResult:
 
 
 # ====================================================================== arming
+@dataclass(frozen=True)
+class CalendarSpec:
+    """C8: chosen weekdays (Mon = 0), minutes after local midnight, IANA timezone. Validated by workflows.calendar."""
+    weekdays: Tuple[int, ...]
+    minutes: int
+    timezone: str
+
+    @property
+    def mask(self) -> int:
+        return cal.weekday_mask(self.weekdays)
+
+
+def _spec_of(s: WorkflowScheduleRecord) -> Optional[CalendarSpec]:
+    if s.weekdays is None or s.time_of_day is None or s.timezone is None:
+        return None
+    return CalendarSpec(cal.mask_days(s.weekdays), s.time_of_day, s.timezone)
+
+
 class ScheduleService:
     def __init__(self, db: Session, workflows: WorkflowService, settings: Settings):
         self.db, self.wf, self.settings = db, workflows, settings
 
-    def arm(self, principal: Principal, workflow_key: str, interval_seconds: int) -> WorkflowScheduleRecord:
+    def arm(self, principal: Principal, workflow_key: str, interval_seconds: int,
+            calendar: Optional[CalendarSpec] = None) -> WorkflowScheduleRecord:
         self._require_manager(principal)
         trigger = ScheduleTrigger(interval_seconds)                     # validates the interval (InvalidWorkflowError)
         rec = self.wf._startable(principal, workflow_key, None)         # newest ACTIVE version, or NotFound
         if trigger not in self.wf.definition_of(rec).triggers:
             raise InvalidWorkflowRequestError("The workflow does not declare that schedule trigger")
         now = self.wf.now()
+        cols = {"weekdays": None, "time_of_day": None, "timezone": None}
+        first = now + timedelta(seconds=interval_seconds)
+        if calendar is not None:
+            try:
+                cols = {"weekdays": calendar.mask, "time_of_day": calendar.minutes, "timezone": calendar.timezone}
+                first = cal.next_fire(now, calendar.mask, calendar.minutes, cal.zone(calendar.timezone).key)
+            except cal.CalendarError as exc:
+                raise InvalidWorkflowRequestError(str(exc)) from None
         existing = self._find(principal.workspace_id, workflow_key, interval_seconds)
         if existing is not None:
-            if existing.enabled:
-                return existing
+            if existing.enabled and _spec_of(existing) == calendar:
+                return existing                                                  # same schedule again: nothing to change
             self.db.execute(update(WorkflowScheduleRecord).where(
-                WorkflowScheduleRecord.id == existing.id, WorkflowScheduleRecord.workspace_id == existing.workspace_id,
-                WorkflowScheduleRecord.enabled.is_(False)).values(
-                enabled=True, armed_by=principal.user_id, disabled_reason=None, updated_at=now,
-                next_fire_at=now + timedelta(seconds=interval_seconds)))
+                WorkflowScheduleRecord.id == existing.id, WorkflowScheduleRecord.workspace_id == existing.workspace_id).values(
+                enabled=True, armed_by=principal.user_id, disabled_reason=None, updated_at=now, next_fire_at=first, **cols))
             self.db.refresh(existing)
             self._event(existing, "workflow.schedule_armed", principal.user_id)
             self.db.commit()
@@ -113,8 +139,7 @@ class ScheduleService:
             raise WorkflowLimitError("Schedule limit reached for this workspace")
         sched = WorkflowScheduleRecord(workspace_id=principal.workspace_id, armed_by=principal.user_id,
                                        workflow_key=workflow_key, interval_seconds=interval_seconds, enabled=True,
-                                       next_fire_at=now + timedelta(seconds=interval_seconds), fired_count=0,
-                                       skipped_count=0)
+                                       next_fire_at=first, fired_count=0, skipped_count=0, **cols)
         self.db.add(sched)
         try:
             self.db.flush()
@@ -160,7 +185,8 @@ class ScheduleService:
     def _event(self, s: WorkflowScheduleRecord, event_type: str, actor: str, **payload) -> None:
         record_event(self.db, workspace_id=s.workspace_id, event_type=event_type, actor=actor,
                      payload={"schedule_id": s.id, "workflow": s.workflow_key, "interval_seconds": s.interval_seconds,
-                              **payload})
+                              **({"weekdays": list(cal.mask_days(s.weekdays)), "time": cal.format_time(s.time_of_day), "timezone": s.timezone}
+                                 if _spec_of(s) else {}), **payload})
 
     def _disable(self, s: WorkflowScheduleRecord, reason: str, actor: str) -> bool:
         res = self.db.execute(update(WorkflowScheduleRecord).where(
@@ -220,7 +246,8 @@ class Scheduler:
             if self.schedules._disable(s, "owner_unavailable", s.armed_by):
                 out.disabled += 1
             return
-        missed = int((now - slot) / interval)
+        spec = _spec_of(s)
+        missed = cal.missed_between(slot, now, spec.mask, spec.minutes, spec.timezone) if spec else int((now - slot) / interval)
         run_id: Optional[str] = None
         code: Optional[str] = None
         ref = f"{s.id}:{int(slot.timestamp())}"
@@ -245,7 +272,8 @@ class Scheduler:
             except WorkflowStateError:
                 self._disable_for(s, "definition_invalid", out)
                 return
-        nxt = slot + interval * (missed + 1)                              # next boundary after now; never backfills
+        nxt = (cal.next_fire(now, spec.mask, spec.minutes, spec.timezone) if spec
+               else slot + interval * (missed + 1))                       # next boundary after now; never backfills
         res = self.db.execute(update(WorkflowScheduleRecord).where(
             WorkflowScheduleRecord.id == s.id, WorkflowScheduleRecord.workspace_id == s.workspace_id,
             WorkflowScheduleRecord.enabled.is_(True), WorkflowScheduleRecord.next_fire_at == seen).values(

@@ -26,7 +26,7 @@ def test_every_frontend_call_exists_in_the_api_with_that_method():
     raw = create_app(Settings(app_env="test", _env_file=None)).openapi()["paths"]
     schema = {norm(k): v for k, v in raw.items()}
     calls = api_calls()
-    assert len(calls) >= 24, calls
+    assert len(calls) >= 28, calls
     for method, path in calls:
         assert path in schema and method.lower() in schema[path], (method, path)
 
@@ -41,4 +41,8 @@ def test_login_and_password_schemas_accept_the_fields_the_frontend_sends():
 def test_the_frontend_ignores_build_output_and_holds_no_secrets():
     assert {"node_modules", "build", ".env"} <= set((FRONT / ".gitignore").read_text().split())
     assert not (FRONT / ".env").exists()
-    assert (FRONT / ".env.example").read_text().count("=") == 1
+    # The example file may list only public build-time settings (REACT_APP_*): never a name that suggests a secret.
+    lines = [l.split("#")[0].strip() for l in (FRONT / ".env.example").read_text().splitlines()]
+    names = [l.split("=", 1)[0] for l in lines if l]
+    assert names and all(n.startswith("REACT_APP_") and not any(w in n for w in ("SECRET", "KEY", "TOKEN", "PASSWORD")) for n in names), names
+    assert "REACT_APP_API_URL=" in lines

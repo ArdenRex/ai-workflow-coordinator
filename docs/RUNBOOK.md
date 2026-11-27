@@ -34,7 +34,7 @@ For whoever is on call. Commands assume the repository root and the production e
 | many_denials | warning | An agent or user keeps requesting something not allowed. Check the policy and the role of the requester. |
 | slow_executions | warning | p95 duration: external system slow or timeouts too long. |
 | agent_runs_overdue / agent_runs_failed / workflow_steps_overdue / workflow_runs_failed | warning | Drive or cancel the stuck run (`POST /workflow-runs/{id}/drive` or `/cancel`). Failed runs: read the run's error code, fix the cause, start a new run. |
-| schedules_overdue / schedules_auto_disabled | warning | The scheduler tick is not running, or a schedule failed repeatedly and was switched off. Call `POST /workflow-tick`, then re-arm the schedule after fixing the cause. |
+| schedules_overdue / schedules_auto_disabled | warning | The scheduler tick is not running, or a schedule failed repeatedly and was switched off. Check the scheduler worker is running (the Recurring tasks page shows its heartbeat; start it with `python -m app.workflows.ticker`; A7b) or call `POST /workflow-tick`, then re-arm the schedule after fixing the cause. |
 | events_stuck | warning | Inbound events were received but not dispatched. Call `POST /workflow-tick`. |
 The dashboard (`/dashboard`) shows the same overview. Alerts are pull-only: poll the endpoint from your own monitor.
 

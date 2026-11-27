@@ -69,3 +69,7 @@ Added to `GET /workspaces/{id}/monitoring/health` (same access, window, read-onl
 - Tests: `tests/test_dashboard.py` (8): permissions, overview equals the three separate reports, workspace isolation, headers, no inline script or dangerous sinks, JS parses with node. Mutation-free area; the browser render check was run by hand with mocked requests.
 - **Not done:** auto-refresh, charts or trends, login screen (the user pastes a token), a dashboard for non-admin members, notifications. Serving `/dashboard` from the API origin means a separate frontend origin would need CORS config. SQLite only.
 - **Step 13 status:** monitoring, health, retries and idempotency review, backup and recovery, percentiles, schedule and event health, alerts and the dashboard are done. See "Not done" lists above for what remains open (Postgres backup procedure, notifications, atomic cap check for Step 14).
+
+## A8: exporting the activity trail
+
+The Activity tab can download the trail as CSV (frontend only; it reuses `GET /workspaces/{id}/activity`, which needs `audit:read`). It is limited to the 200 most recent events, carries only the endpoint's fixed fields, and is not itself written to the audit trail. A full-history export with date filters and its own audit entry would need a new backend endpoint.

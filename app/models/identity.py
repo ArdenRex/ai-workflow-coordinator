@@ -9,7 +9,7 @@ import re
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, UniqueConstraint, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.database import Base
@@ -29,9 +29,17 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     full_name: Mapped[Optional[str]] = mapped_column(String(200))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    email_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)      # B6: set only by a one-time emailed link
+    # C10: a person can switch off the optional alert emails written to them as an owner or admin. Payment-problem emails have no switch on purpose.
+    email_approvals: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    email_usage: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")      # 14.7: bumping it invalidates every token issued before
 
     memberships: Mapped[list["Membership"]] = relationship(back_populates="user")
+
+    @property
+    def email_verified(self) -> bool:
+        return self.email_verified_at is not None
 
     @validates("email")
     def _normalize_email(self, _key, value: str) -> str:

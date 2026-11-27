@@ -1,3 +1,4 @@
+import PageHelp from "../components/PageHelp";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import { useWorkspace } from "../auth/WorkspaceContext";
@@ -6,7 +7,7 @@ import { age, attentionList, connectionState, duration, headlineCounts, pct, SEV
 const REFRESH_MS = 30000;
 const when = (s) => (s ? new Date(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`).toLocaleString() : "—");
 const Tile = ({ label, value, tone }) => (<div className="card" style={{ flex: "1 1 140px", marginBottom: 0 }}>
-  <div className="hint">{label}</div><div style={{ fontSize: 28, fontWeight: 700, color: tone === "bad" && value > 0 ? "#ffb3ba" : "var(--text)" }}>{value}</div></div>);
+  <div className="hint">{label}</div><div style={{ fontSize: 28, fontWeight: 700, color: tone === "bad" && value > 0 ? "var(--err-text)" : "var(--text)" }}>{value}</div></div>);
 
 export default function MonitoringPage({ onNavigate }) {
   const { current, can } = useWorkspace();
@@ -27,6 +28,7 @@ export default function MonitoringPage({ onNavigate }) {
   return (
     <>
       <h1>Monitoring</h1>
+      <PageHelp id="monitoring" />
       <p style={{ color: "var(--text-2)" }}>How the AI is doing in <strong>{current.name}</strong>. Refreshes every 30 seconds{at ? ` · updated ${at.toLocaleTimeString()}` : ""}.</p>
       <div className="tabs" role="tablist" aria-label="Time window">
         {WINDOWS.map((w) => <button key={w.seconds} role="tab" aria-selected={windowSeconds === w.seconds} onClick={() => setWindow(w.seconds)}>{w.label}</button>)}

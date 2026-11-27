@@ -27,3 +27,6 @@ Tables are created once and TRUNCATED after every test. Needs a PostgreSQL drive
 - The advisory lock is per workspace and held only for the claim, not while the tool runs. Many parallel runs in one workspace with a cap serialise on that short step.
 - Only PostgreSQL 16 was tested. No load test, no connection-pool tuning, no failover or replica testing.
 - The backup tool (`python -m app.backup`) is SQLite only. Use `pg_dump`/`pg_restore` for PostgreSQL; that procedure is documented but its restore has not been tested end to end.
+
+## PG1: a NUL character (found by the full-suite run)
+PostgreSQL cannot store the NUL character (`\x00`) in text; SQLite could. A NUL in an address, query string or JSON body used to reach the database and end in a 500. Now a NUL in the address or query is refused with a 400 in the request middleware, and one that still reaches the database is turned into a content-free 400 by a central handler. `tests/test_pg1_nul.py` covers the address, query, JSON bodies (NUL and very long text) on every workspace write route, and register/login. Its JSON-body check only fails on PostgreSQL, so run the suite with `TEST_DATABASE_URL` before a release.

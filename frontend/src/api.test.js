@@ -46,3 +46,16 @@ test("error text is readable and never dumps raw JSON", () => {
   expect(errorText(429, {}, "30")).toContain("30 seconds");
   expect(errorText(500, { detail: "boom" })).not.toContain("boom");
 });
+
+describe("C12/C16: 403 sentences the person can act on are shown, every other 403 stays the generic role message", () => {
+  test("wrong current password and the confirm-your-email hint come through", () => {
+    expect(errorText(403, { detail: "Current password is incorrect" })).toBe("Current password is incorrect");
+    expect(errorText(403, { detail: "Please confirm your email address first. Open Account and press Send confirmation email." }))
+      .toBe("Please confirm your email address first. Open Account and press Send confirmation email.");
+  });
+  test("any other 403 text is not echoed", () => {
+    expect(errorText(403, { detail: "Something internal about roles" })).toMatch(/^Your role does not allow this/);
+    expect(errorText(403, { detail: "Current password is incorrect, here is a secret" })).toMatch(/^Your role does not allow this/);
+    expect(errorText(403, {})).toMatch(/^Your role does not allow this/);
+  });
+});

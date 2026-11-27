@@ -150,3 +150,14 @@ any UI.
 drive `submit_proposal`); argument values are not checked for being grounded in the user's words (risky
 tools are protected by approval, not by grounding); one tool call per request; availability of the
 workspace's connection is not checked at plan time; no rate/spend limits (Steps 12/14).
+
+
+## U1: zero AI setup for users
+- The platform AI (the `LLM_*` settings) is the default for every workspace. Users never see an "AI model" form.
+- A workspace may still store its own key (provider `llm`). It is shown only under **Connections > Advanced: use your own AI**.
+- `GET /workspaces/{id}/ai/status` (needs `ai:use`) returns `{source: platform|workspace|unavailable, ready}`. It reads configuration only: no model call, no secret decrypted, nothing about other workspaces.
+- If no AI is usable, AI routes answer 502 with a plain message telling the user to contact their administrator.
+- Operators: in production set `LLM_PROVIDER=openai_compatible`, `LLM_BASE_URL` (https) and `LLM_API_KEY`. `fake` is refused in production.
+
+## Usage metering and caps (B3)
+`LLMService` counts every call per workspace and day and refuses a call once a monthly cap is reached (`LLMBudgetExceededError`, HTTP 402). See `docs/AI_USAGE.md`.

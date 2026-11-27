@@ -21,13 +21,24 @@ export function AuthProvider({ children }) {
     api.me().then(setUser).catch(() => {}).finally(() => setBooting(false));
   }, []);
 
-  const signIn = useCallback(async (email, password, rememberMe) => {
-    const t = await api.login(email, password, rememberMe);
+  const finish = useCallback(async (t, rememberMe) => {
     saveSession(t.access_token, t.expires_in, rememberMe);
     setRemember(!!rememberMe);
     setNotice("");
     setUser(await api.me());
   }, []);
+
+  // C16: with two-factor on, the password step returns a challenge instead of a session. Returns { mfaToken } then; the caller asks for the code.
+  const signIn = useCallback(async (email, password, rememberMe) => {
+    const t = await api.login(email, password, rememberMe);
+    if (t.mfa_required) return { mfaToken: t.mfa_token };
+    await finish(t, rememberMe);
+    return {};
+  }, [finish]);
+
+  const signInWithCode = useCallback(async (mfaToken, code, rememberMe) => {
+    await finish(await api.loginMfa(mfaToken, code), rememberMe);
+  }, [finish]);
 
   const signUp = useCallback(async (email, password, fullName, rememberMe) => {
     await api.register(email, password, fullName);
@@ -41,7 +52,8 @@ export function AuthProvider({ children }) {
 
   const replaceToken = useCallback((t, rememberMe) => { saveSession(t.access_token, t.expires_in, rememberMe); setRemember(!!rememberMe); }, []);
 
-  const value = useMemo(() => ({ user, remember, booting, notice, signIn, signUp, signOut, replaceToken }),
-    [user, remember, booting, notice, signIn, signUp, signOut, replaceToken]);
+  const endSession = drop;   // B2: end the local session without calling the server (used after the account is deleted)
+  const value = useMemo(() => ({ user, remember, booting, notice, signIn, signInWithCode, signUp, signOut, replaceToken, endSession }),
+    [user, remember, booting, notice, signIn, signInWithCode, signUp, signOut, replaceToken, endSession]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

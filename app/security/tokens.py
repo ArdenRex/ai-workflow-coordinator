@@ -57,3 +57,29 @@ def decode_access_claims(settings: Settings, token: str) -> tuple[str, int]:
     if isinstance(tv, bool) or not isinstance(tv, int) or tv < 0:
         raise InvalidTokenError("bad claims")
     return sub, tv
+
+
+MFA_TOKEN_TYPE = "mfa"
+
+
+def create_mfa_challenge(settings: Settings, user_id: str, version: int, remember: bool, now: datetime | None = None) -> tuple[str, int]:
+    """C16: proves the password step was passed. Never accepted as a session (its type is not \"access\"), short-lived, and dead once the person's
+    sessions are revoked (token version)."""
+    now = now or datetime.now(timezone.utc)
+    ttl = timedelta(minutes=settings.mfa_challenge_ttl_minutes)
+    claims = {"sub": user_id, "typ": MFA_TOKEN_TYPE, "iss": settings.jwt_issuer, "iat": int(now.timestamp()), "exp": int((now + ttl).timestamp()),
+              "jti": uuid.uuid4().hex, "tv": int(version), "rm": bool(remember)}
+    return jwt.encode(claims, derive_key(settings, "jwt"), algorithm=ALGORITHM), int(ttl.total_seconds())
+
+
+def decode_mfa_challenge(settings: Settings, token: str) -> tuple[str, int, bool]:
+    """(user id, token version, remember_me) or InvalidTokenError."""
+    try:
+        claims = jwt.decode(token, derive_key(settings, "jwt"), algorithms=[ALGORITHM], issuer=settings.jwt_issuer,
+                            options={"require": ["exp", "iat", "sub", "iss"]})
+    except jwt.PyJWTError as exc:
+        raise InvalidTokenError(type(exc).__name__) from exc
+    sub, tv = claims.get("sub"), claims.get("tv", 0)
+    if claims.get("typ") != MFA_TOKEN_TYPE or not isinstance(sub, str) or not sub or isinstance(tv, bool) or not isinstance(tv, int) or tv < 0:
+        raise InvalidTokenError("bad claims")
+    return sub, tv, bool(claims.get("rm", False))

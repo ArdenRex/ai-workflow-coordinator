@@ -33,6 +33,6 @@ export function WorkspaceProvider({ children }) {
 
   const create = useCallback(async (name) => { const ws = await api.createWorkspace(name); await reload(ws.id); }, [reload]);
   const can = useCallback((perm) => !!current && hasPermission(current.permissions, perm), [current]);
-  const value = useMemo(() => ({ list, current, error, select, create, can }), [list, current, error, select, create, can]);
+  const value = useMemo(() => ({ list, current, error, select, create, can, refresh: reload }), [list, current, error, select, create, can, reload]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

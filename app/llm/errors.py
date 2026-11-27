@@ -44,3 +44,13 @@ class LLMBadResponseError(LLMError):
 class LLMStructuredOutputError(LLMError):
     """The model never produced output that validates against the schema (after bounded repair)."""
     code = "llm_structured_invalid"
+
+
+class LLMBudgetExceededError(LLMError):
+    """The workspace used up its monthly AI allowance (the platform cap or its own cap). Never retried; the call is not made.
+    `scope` is "platform" or "workspace" and is the only detail carried."""
+    code = "llm_budget_exceeded"
+
+    def __init__(self, scope: str = "workspace"):
+        super().__init__("Monthly AI usage limit reached")
+        self.scope = scope

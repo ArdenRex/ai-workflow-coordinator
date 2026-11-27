@@ -132,3 +132,6 @@ stays content-free over the whole lifecycle; expired items never reach a prompt 
 read preferences; size, tag, lifetime and workspace limits hold; a memory failure never blocks a run.
 Known limits carried to Step 14: everything ran on SQLite (Postgres concurrency re-check); retrieval searches the newest
 1000 visible items (`truncated` says so).
+
+## A6: UI
+The frontend "Knowledge" page (`frontend/src/pages/KnowledgePage.jsx`, helpers in `frontend/src/knowledge.js`) uses the 8.5 routes unchanged; no backend, migration or setting change. Content is stored as plain text (see 8.2), and a removal purges it. The page never shows other people's preferences (the server hides them) and warns not to paste passwords or keys (the server refuses secret-looking text).

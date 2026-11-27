@@ -220,6 +220,39 @@ def test_approval_pause_then_continue_after_a_human_decides(writer, db_session):
     assert len(CALLS) == 1
 
 
+def test_a1_the_requester_can_see_the_decision_that_the_page_waits_for(writer, db_session):
+    """The Goals page continues a paused plan once the approval named in the plan summary leaves PENDING. It finds that
+    approval in the requester's own approval list by execution id, so that link must hold for a member who cannot decide."""
+    client, hs, ws, _, script = writer
+    r = create(client, hs["member"], ws, script, [st("w", "task_writer")], *WRITE, execute=True)
+    plan_id = r.json()["plan"]["id"]
+    ex_id = r.json()["plan"]["summary"]["needs_attention"]["approvals"][0]["execution_id"]
+    listing = lambda: client.get(f"/workspaces/{ws['id']}/approvals?limit=200", headers=hs["member"])
+    mine = {a["execution_id"]: a for a in listing().json()}
+    assert mine[ex_id]["status"] == "PENDING" and mine[ex_id]["can_decide"] is False and mine[ex_id]["input"] is None
+    approval = db_session.scalar(select(Approval).where(Approval.execution_id == ex_id))
+    ApprovalService(db_session).decide(approval.id, principal(db_session, "owner@x.com", ws["id"]), approve=True)
+    assert {a["execution_id"]: a["status"] for a in listing().json()}[ex_id] == "APPROVED"
+    assert client.get(f"{base(ws)}/{plan_id}", headers=hs["member"]).json()["summary"]["headline"] == "waiting_approval"   # nothing ran yet
+    assert CALLS == []
+    done = client.post(f"{base(ws)}/{plan_id}/run", json=run_body(r), headers=hs["member"])      # what the page then sends
+    assert done.json()["drive_state"] == "completed" and done.json()["plan"]["status"] == "succeeded" and len(CALLS) == 1
+
+
+def test_a1_a_rejected_approval_lets_the_plan_settle_without_running_the_action(writer, db_session):
+    client, hs, ws, _, script = writer
+    r = create(client, hs["member"], ws, script, [st("w", "task_writer"), st("y", deps=["w"])], *WRITE, execute=True)
+    plan_id = r.json()["plan"]["id"]
+    ex_id = r.json()["plan"]["summary"]["needs_attention"]["approvals"][0]["execution_id"]
+    approval = db_session.scalar(select(Approval).where(Approval.execution_id == ex_id))
+    ApprovalService(db_session).decide(approval.id, principal(db_session, "owner@x.com", ws["id"]), approve=False)
+    status = {a["execution_id"]: a["status"] for a in client.get(f"/workspaces/{ws['id']}/approvals?limit=200", headers=hs["member"]).json()}
+    assert status[ex_id] == "REJECTED"
+    done = client.post(f"{base(ws)}/{plan_id}/run", json=run_body(r), headers=hs["member"])
+    assert done.status_code == 200 and done.json()["plan"]["status"] in ("failed", "cancelled") and done.json()["drive_state"] != "paused_approval"
+    assert CALLS == []                                                                      # the rejected action never ran
+
+
 def test_cancel_over_http_cancels_runs_and_withdraws_the_approval(writer, db_session):
     client, hs, ws, _, script = writer
     r = create(client, hs["member"], ws, script, [st("w", "task_writer"), st("y", deps=["w"])], *WRITE, execute=True)
@@ -242,3 +275,37 @@ def test_no_goal_or_instruction_text_in_logs_events_or_reads(rig, db_session, ca
     blob = json.dumps([e.payload for e in db_session.scalars(select(SystemEvent))], default=str) + caplog.text + "".join(reads)
     blob += json.dumps(r.json()["plan"])
     assert CANARY not in blob
+
+
+# ------------------------------------------------------------------ U4: ready-made tasks
+def test_u4_templates_are_listed_for_plan_runners_only(rig):
+    client, hs, ws, other, script = rig
+    r = client.get(f"{base(ws)}/templates", headers=hs["member"])
+    assert r.status_code == 200 and [t["key"] for t in r.json()] == ["attention", "changes", "leads", "meetings"]
+    assert all({"key", "title", "description", "goal"} == set(t) for t in r.json())
+    assert client.get(f"{base(ws)}/templates", headers=hs["viewer"]).status_code == 403
+    assert client.get(f"{base(ws)}/templates").status_code == 401
+
+
+def test_u4_a_ready_made_plan_shows_its_title_and_stores_no_goal_text(rig, db_session):
+    from app.orchestration.templates import TEMPLATES
+    client, hs, ws, _, script = rig
+    goal = TEMPLATES["attention"]["goal"]
+    r = create(client, hs["member"], ws, script, [st("a")], goal=goal, template="attention")
+    assert r.status_code == 200, r.text
+    plan = r.json()["plan"]
+    assert plan["template_key"] == "attention" and plan["title"] == "What needs my attention?"
+    assert db_session.get(PlanRecord, plan["id"]).template_key == "attention"
+    listed = client.get(base(ws), headers=hs["member"]).json()
+    assert listed[0]["title"] == "What needs my attention?"
+    assert goal not in client.get(base(ws), headers=hs["member"]).text
+
+
+def test_u4_custom_goals_have_no_title_and_templates_cannot_label_other_goals(rig):
+    from app.orchestration.templates import TEMPLATES
+    client, hs, ws, _, script = rig
+    plan = create(client, hs["member"], ws, script, [st("a")]).json()["plan"]
+    assert plan["template_key"] is None and plan["title"] is None
+    for payload in ({"goal": GOAL, "template": "attention"}, {"goal": TEMPLATES["leads"]["goal"], "template": "nope"},
+                    {"goal": TEMPLATES["leads"]["goal"], "template": "attention"}):
+        assert client.post(base(ws), json=payload, headers=hs["member"]).status_code == 422

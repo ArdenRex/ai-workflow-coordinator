@@ -191,3 +191,6 @@ Policies, autonomy levels 1-5, risk classification, execution limits, escalation
 
 ## 14.2 note: the execution cap under concurrency
 The cap is now re-checked inside the claim under a per-workspace lock (PostgreSQL), so parallel runs cannot exceed it. See docs/POSTGRES.md. The escalation threshold is still count-then-park.
+
+## A5: UI
+The frontend "AI rules" page (`frontend/src/pages/PolicyPage.jsx`, helpers in `frontend/src/policy.js`) uses the existing routes only; no backend, migration or setting change. Not editable on the page yet: `disabled_tools`, `approval_required_tools`, `risk_overrides` and `auto_execute_tools` (preserved on save). Levels 1-2 are shown as recorded but behaving like level 3, and level 5 as safeguards without extra authority, matching 12.1 and 12.5.

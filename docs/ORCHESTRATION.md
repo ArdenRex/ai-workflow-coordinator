@@ -124,3 +124,14 @@ The model, the goal and the step instructions are treated as hostile.
 Fix found by these tests (Step 6 code): `AgentRunService.resume` did not check the deadline of a waiting run, so with no
 sweeper running (Step 9) an approval decided after the approval wait had expired could still execute. `resume` now
 expires the run (withdrawing the approval) and the executor returns the expired run without executing anything.
+
+## Continuing a paused plan (A1)
+The server never continues a plan on its own: `POST /plans/{id}/run` needs the goal and steps again, and only the plan's creator may call it. The web app does this for the creator while the Goals page is open (see `frontend/README.md`, A1). Any other client must do the same: after the approval is decided, call `/run` with the original goal and steps. The requester's `GET /approvals` lists their own approvals (without the tool input), and each plan summary's `needs_attention.approvals[].execution_id` matches an approval's `execution_id`.
+
+## Plan results (A3)
+`GET /workspaces/{id}/plans/{plan_id}/results` (needs `agent:run`) returns, for each step of the plan, the stored output of the kernel execution the step points at.
+- **Who:** only the user who created the plan. An admin can see that the plan exists (`GET /plans/{id}`) but gets a plain 404 here. An execution is returned only if it is in the plan's workspace, was requested by the same user, and SUCCEEDED; otherwise the step shows no output (no error that would reveal anything).
+- **What:** the tool's validated output, with secret-looking keys replaced by `[REDACTED]` (the audit trail's helper). An output over 64,000 bytes is withheld (`truncated: true`), never cut in half. The goal and instruction text are still never stored or returned.
+- **Trail:** every successful read adds an `orchestration.results_read` event (plan id and a count only). The response carries `Cache-Control: no-store`.
+- **Kinds:** `kind` is `attention`, `changes`, `meetings` or `opportunities` for the four ready-made reports, otherwise null.
+- **Retention:** outputs stay with the execution record as before; this endpoint does not add a new copy and does not delete anything. Output may contain text from connected systems; treat it as data, never instructions.

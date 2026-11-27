@@ -7,6 +7,7 @@ Runs         POST /workflows/{key}/runs (manual start, PENDING) · GET /workflow
              POST /workflow-runs/{id}/drive · POST /workflow-runs/{id}/cancel
 Events       POST /workflow-events · GET /workflow-events[/{id}]
 Schedules    GET /workflow-schedules · POST /workflow-schedules (arm) · POST /workflow-schedules/disarm
+Scheduler    GET /workflow-scheduler (agent:run; is the scheduler worker running? A7b)
 Tick         POST /workflow-tick (admin; limited to THIS workspace; fires due schedules and drives schedule/event runs)
 
 Humans only: the caller is the signed-in user acting as themselves, so an agent can never define, start, emit, arm or
@@ -20,7 +21,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents import errors as ae
@@ -39,13 +41,15 @@ from app.llm import errors as llm_errors
 from app.llm.credentials import workspace_llm
 from app.memory.context import memory_provider
 from app.models.enums import StepState, WorkflowRunStatus, WorkflowStatus
+from app.models.scheduler import GRACE_PASSES, WORKER_NAME, SchedulerHeartbeat
 from app.models.workflows import (WorkflowEventRecord, WorkflowRecord, WorkflowRunRecord, WorkflowScheduleRecord,
                                   WorkflowStepRecord)
 from app.workflows import errors as we
 from app.workflows.definition import from_dict
 from app.workflows.engine import WorkflowEngine
 from app.workflows.events import EventService
-from app.workflows.scheduler import ScheduleService, Scheduler
+from app.workflows import calendars as cal
+from app.workflows.scheduler import CalendarSpec, ScheduleService, Scheduler, _aware, _spec_of
 from app.workflows.store import WorkflowService
 
 MAX_DB_INT = 2_147_483_647          # 14.6: a larger integer overflows the database driver (a 500); refuse it as a 422 instead
@@ -192,12 +196,23 @@ class ScheduleView(BaseModel):
     fired_count: int
     skipped_count: int
     disabled_reason: Optional[str]
+    weekdays: Optional[List[int]] = None     # C8: set for a weekday and time-of-day schedule
+    time: Optional[str] = None
+    timezone: Optional[str] = None
 
     @classmethod
     def of(cls, s: WorkflowScheduleRecord) -> "ScheduleView":
-        return cls(id=s.id, workflow_key=s.workflow_key, interval_seconds=s.interval_seconds, enabled=s.enabled,
+        spec = _spec_of(s)
+        return cls(weekdays=list(spec.weekdays) if spec else None, time=cal.format_time(spec.minutes) if spec else None,
+                   timezone=spec.timezone if spec else None, id=s.id, workflow_key=s.workflow_key, interval_seconds=s.interval_seconds, enabled=s.enabled,
                    armed_by=s.armed_by, next_fire_at=s.next_fire_at, last_fired_at=s.last_fired_at,
                    fired_count=s.fired_count, skipped_count=s.skipped_count, disabled_reason=s.disabled_reason)
+
+
+class SchedulerStatusView(BaseModel):
+    state: str                       # running | stale | never
+    last_beat_at: Optional[datetime]
+    interval_seconds: Optional[int]
 
 
 class TickView(BaseModel):
@@ -226,6 +241,25 @@ class ScheduleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     workflow_key: str = Field(min_length=1, max_length=40)
     interval_seconds: int = Field(ge=1, le=10_000_000)      # the exact 60 s .. 30 day range is enforced by the model
+    # C8: weekday and time-of-day (all three together, or none for a plain interval). interval_seconds is then the workflow's declared anchor.
+    weekdays: Optional[List[int]] = Field(None, max_length=7)    # 0 = Monday ... 6 = Sunday
+    time: Optional[str] = Field(None, max_length=5)              # "HH:MM", local 24-hour time
+    timezone: Optional[str] = Field(None, max_length=64)         # IANA name, e.g. "Asia/Karachi"
+
+    @model_validator(mode="after")
+    def _all_or_none(self):
+        if len([v for v in (self.weekdays, self.time, self.timezone) if v is not None]) not in (0, 3):
+            raise ValueError("weekdays, time and timezone must be given together")
+        return self
+
+    def calendar(self) -> Optional[CalendarSpec]:
+        if self.weekdays is None:
+            return None
+        try:
+            cal.weekday_mask(self.weekdays); cal.zone(self.timezone)
+            return CalendarSpec(tuple(sorted(self.weekdays)), cal.parse_time(self.time), self.timezone)
+        except cal.CalendarError as exc:
+            raise HTTPException(422, {"code": "invalid_schedule", "message": str(exc)}) from None
 
 
 class TickRequest(BaseModel):
@@ -421,7 +455,7 @@ def arm_schedule(body: ScheduleRequest, ctx: WorkspaceContext = Depends(require_
     re-checked at every fire. Admins only."""
     try:
         return ScheduleView.of(_schedules(db, settings, agents).arm(ctx.principal(), body.workflow_key,
-                                                                    body.interval_seconds))
+                                                                    body.interval_seconds, body.calendar()))
     except we.WorkflowError as exc:
         raise _http(exc)
 
@@ -435,6 +469,20 @@ def disarm_schedule(body: ScheduleRequest, ctx: WorkspaceContext = Depends(requi
                                                                        body.interval_seconds))
     except we.WorkflowError as exc:
         raise _http(exc)
+
+
+@router.get("/workflow-scheduler", response_model=SchedulerStatusView)
+def scheduler_status(ctx: WorkspaceContext = Depends(require_permission("agent:run")),
+                     db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
+                     agents: AgentRegistry = Depends(get_agent_registry)):
+    """Is the scheduler worker running? One platform-wide heartbeat (a timestamp and the worker's interval, no tenant data).
+    `running` until three of the worker's own intervals pass without a beat, then `stale`; `never` if it has not reported."""
+    row = db.scalar(select(SchedulerHeartbeat).where(SchedulerHeartbeat.name == WORKER_NAME))
+    if row is None:
+        return SchedulerStatusView(state="never", last_beat_at=None, interval_seconds=None)
+    beat = _aware(row.beat_at)
+    fresh = (_aware(_wf(db, settings, agents).now()) - beat).total_seconds() <= GRACE_PASSES * row.interval_seconds
+    return SchedulerStatusView(state="running" if fresh else "stale", last_beat_at=beat, interval_seconds=row.interval_seconds)
 
 
 # ------------------------------------------------------------------ tick

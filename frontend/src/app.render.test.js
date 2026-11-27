@@ -1,3 +1,4 @@
+jest.mock("./oauth", () => ({ ...jest.requireActual("./oauth"), goTo: jest.fn() }));
 import { act } from "react-dom/test-utils";
 import { createRoot } from "react-dom/client";
 import App from "./App";
@@ -6,12 +7,12 @@ import { saveSession } from "./api";
 global.IS_REACT_ACT_ENVIRONMENT = true;
 const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
-function fakeApi(perms) {
+function fakeApi(perms, extra = {}) {
   const ws = { id: "w1", name: "Acme", slug: "acme", role: "owner", created_at: "2026-01-01T00:00:00", permissions: perms };
   const cred = { id: "c1", provider: "slack", name: "Company Slack", config: { allow_write: false }, version: 1, is_active: true, created_at: "2026-01-01T00:00:00", last_test_ok: null };
   const routes = {
     "GET /auth/me": { id: "u1", email: "a@b.co", full_name: "Ann" },
-    "GET /workspaces": [ws], "GET /workspaces/w1": ws, "GET /workspaces/w1/credentials": [cred],
+    "GET /workspaces": [ws], "GET /workspaces/w1": ws, "GET /workspaces/w1/credentials": [cred], "GET /workspaces/w1/ai/status": { source: "platform", ready: true }, ...extra,
   };
   const calls = [];
   global.fetch = jest.fn(async (url, init = {}) => {
@@ -49,6 +50,25 @@ test("an admin sees the connections list and the connect form", async () => {
   expect(el.textContent).toContain("Company Slack");
   expect(el.textContent).toContain("Connect a system");
   expect(el.textContent).toContain("Test");
+});
+
+test("U1: the AI needs no setup; 'your own AI' is only under Advanced", async () => {
+  const calls = fakeApi(["connection:read", "connection:write", "ai:use"]);
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/connections");
+  expect(calls).toContain("GET /workspaces/w1/ai/status");
+  expect(el.textContent).toContain("nothing to set up");
+  const main = el.querySelector("#prov");
+  expect([...main.options].map((o) => o.value)).not.toContain("llm");
+  expect(el.querySelector("details summary").textContent).toMatch(/Advanced/);
+  expect(el.querySelector("details select").value).toBe("llm");
+});
+
+test("U1: a member without AI rights makes no status call", async () => {
+  const calls = fakeApi(["connection:read"]);
+  saveSession("tok", 3600, false);
+  await mount("/connections");
+  expect(calls).not.toContain("GET /workspaces/w1/ai/status");
 });
 
 test("a read-only member sees connections but no way to change them", async () => {
@@ -149,7 +169,7 @@ test("an approver sees the request, reviews its details and approves with one co
   window.confirm = jest.fn(() => true);
   saveSession("tok", 3600, false);
   const { el } = await mount("/approvals");
-  expect(el.textContent).toContain("email send"); expect(el.textContent).toContain("High risk"); expect(el.textContent).toContain("1 waiting");
+  expect(el.textContent).toContain("Send an email"); expect(el.textContent).toContain("High risk"); expect(el.textContent).toContain("1 waiting");
   expect(el.textContent).not.toContain("x@y.co");                                   // details stay hidden until reviewed
   await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "Review details").click(); });
   expect(el.textContent).toContain("x@y.co");
@@ -157,6 +177,7 @@ test("an approver sees the request, reviews its details and approves with one co
   await flush();
   expect(window.confirm).toHaveBeenCalled();
   expect(calls.some((c) => c.startsWith("POST /workspaces/w1/approvals/a1/approve"))).toBe(true);
+  expect(el.querySelector('[data-testid="decision-notice"]').textContent).toContain("carries on by itself");   // A1: says what happens next
 });
 
 test("declining the confirmation sends nothing", async () => {
@@ -227,4 +248,108 @@ test("a member without audit rights gets an explanation and no API call", async 
   const { el } = await mount("/monitoring");
   expect(el.textContent).toContain("available to workspace admins and owners");
   expect(calls.some((c) => c.includes("monitoring"))).toBe(false);
+});
+
+test("U2: a new admin sees the next step and a button for it", async () => {
+  const calls = fakeApi(["connection:read", "connection:write", "agent:run"], { "GET /workspaces/w1/onboarding": { has_system: false, has_rule: null, has_goal: false, has_teammate: null } });
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/");
+  expect(calls).toContain("GET /workspaces/w1/onboarding");
+  expect(el.textContent).toContain("Getting started");
+  expect(el.textContent).toContain("1 of 3 steps done");
+  const btn = [...el.querySelectorAll("button")].find((b) => b.textContent === "Connect a system");
+  expect(btn).toBeTruthy();
+  await act(async () => { btn.click(); });
+  expect(window.location.pathname).toBe("/connections");
+});
+
+test("U2: once a system is connected and a goal exists the checklist disappears", async () => {
+  fakeApi(["connection:read", "connection:write", "agent:run"], { "GET /workspaces/w1/onboarding": { has_system: true, has_rule: null, has_goal: true, has_teammate: null } });
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/");
+  expect(el.textContent).not.toContain("Getting started");
+});
+
+test("U2: Hide remembers the choice, and a role with no rights makes no extra calls", async () => {
+  fakeApi(["connection:read", "connection:write", "agent:run"], { "GET /workspaces/w1/onboarding": { has_system: false, has_rule: null, has_goal: false, has_teammate: null } });
+  saveSession("tok", 3600, false);
+  const first = await mount("/");
+  await act(async () => { [...first.el.querySelectorAll("button")].find((b) => b.textContent === "Hide this").click(); });
+  expect(first.el.textContent).not.toContain("Getting started");
+  expect(window.localStorage.getItem("aceden_ai_os_gs_hidden_w1")).toBe("1");
+  const calls = fakeApi([]);
+  const { el } = await mount("/");
+  expect(el.textContent).not.toContain("Getting started");
+  expect(calls.filter((c) => /onboarding/.test(c))).toEqual([]);
+});
+
+test("U3: pages explain themselves and approvals read as sentences", async () => {
+  fakeApi(["connection:read"]);
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/connections");
+  expect(el.textContent).toContain("Connections are the tools your business already uses");
+});
+
+test("U4: quick task buttons start a plan with the ready-made goal, and history shows titles", async () => {
+  const T = { key: "attention", title: "What needs my attention?", description: "d", goal: "Show me what needs my attention across my connected systems." };
+  const planRow = { id: "p1", status: "succeeded", requested_by: "u1", goal_chars: 5, step_count: 1, cancel_requested: false, error_code: null, started_at: null, finished_at: null, created_at: "2026-01-01T00:00:00", steps: [], title: "What changed this week?" };
+  const calls = fakeApi(["agent:run", "ai:use"], {
+    "GET /workspaces/w1/plans/templates": [T], "GET /workspaces/w1/plans?limit=30": [planRow, { ...planRow, id: "p2", title: null }],
+    "POST /workspaces/w1/plans": { decomposition: "planned", message: "Here is the plan", plan: { ...planRow, id: "p3", status: "pending" }, proposed_steps: [{ id: "a", agent_id: "ops_agent", instruction: "x", depends_on: [] }] },
+  });
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/goals");
+  expect(calls).toContain("GET /workspaces/w1/plans/templates");
+  expect(el.textContent).toContain("What changed this week?");
+  expect(el.textContent).toContain("Your own goal");
+  const btn = [...el.querySelectorAll("button")].find((b) => b.textContent === "What needs my attention?");
+  await act(async () => { btn.click(); }); await flush();
+  const post = global.fetch.mock.calls.find(([u, i]) => u === "/workspaces/w1/plans" && i && i.method === "POST");
+  const body = JSON.parse(post[1].body);
+  expect(body.template).toBe("attention"); expect(body.goal).toBe(T.goal); expect(body.execute).toBe(false);
+  expect(el.textContent).toContain("Review the plan");
+});
+
+test("U4: a failed quick task shows a plain message", async () => {
+  const T = { key: "leads", title: "Show qualified leads", description: "d", goal: "g" };
+  fakeApi(["agent:run"], { "GET /workspaces/w1/plans/templates": [T], "GET /workspaces/w1/plans?limit=30": [] });
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/goals");
+  await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "Show qualified leads").click(); }); await flush();
+  expect(el.querySelector("[role=alert]")).toBeTruthy();
+});
+
+const OC = { "GET /workspaces/w1/oauth/providers": [{ provider: "gmail", label: "Gmail", available: true }, { provider: "slack", label: "Slack", available: false }],
+  "POST /workspaces/w1/oauth/start": { authorize_url: "https://accounts.google.com/o/oauth2/v2/auth?x=1" } };
+
+test("U5: one-click buttons appear only for available systems and start the sign-in", async () => {
+  const { goTo } = require("./oauth");
+  const calls = fakeApi(["connection:read", "connection:write"], OC);
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/connections");
+  const names = [...el.querySelectorAll("button")].map((b) => b.textContent);
+  expect(names).toContain("Connect Gmail"); expect(names).not.toContain("Connect Slack");
+  expect(el.textContent).toContain("Or connect with a key");
+  await act(async () => { [...el.querySelectorAll("button")].find((b) => b.textContent === "Connect Gmail").click(); }); await flush();
+  const post = global.fetch.mock.calls.find(([u]) => u === "/workspaces/w1/oauth/start");
+  expect(JSON.parse(post[1].body)).toEqual({ provider: "gmail", allow_write: false });
+  expect(goTo).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/v2/auth?x=1");
+  expect(calls).toContain("GET /workspaces/w1/oauth/providers");
+});
+
+test("U5: nothing one-click is shown when no provider is set up, or for roles that cannot connect", async () => {
+  fakeApi(["connection:read", "connection:write"], { "GET /workspaces/w1/oauth/providers": [{ provider: "gmail", label: "Gmail", available: false }] });
+  saveSession("tok", 3600, false);
+  expect((await mount("/connections")).el.textContent).not.toContain("Connect with one click");
+  const calls = fakeApi(["connection:read"], OC);
+  expect((await mount("/connections")).el.textContent).not.toContain("Connect with one click");
+  expect(calls).not.toContain("GET /workspaces/w1/oauth/providers");
+});
+
+test("U5: coming back from the provider shows the result and clears the address bar", async () => {
+  fakeApi(["connection:read", "connection:write"], OC);
+  saveSession("tok", 3600, false);
+  const { el } = await mount("/connections?connected=gmail");
+  expect(el.textContent).toContain("Gmail is connected");
+  expect(window.location.search).toBe("");
 });

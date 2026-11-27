@@ -30,6 +30,7 @@ class PlanRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     goal_digest: Mapped[str] = mapped_column(String(64))
     goal_chars: Mapped[int] = mapped_column(Integer)
     plan_digest: Mapped[str] = mapped_column(String(64))
+    template_key: Mapped[Optional[str]] = mapped_column(String(32))     # a fixed catalog key, never user text
     step_count: Mapped[int] = mapped_column(Integer)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(128))
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)

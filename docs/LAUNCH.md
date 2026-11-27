@@ -6,7 +6,7 @@ Software gates are proven by tests in this repo. Human gates cannot be proven by
 | # | Gate | Who | How to prove it | Status |
 |---|------|-----|-----------------|--------|
 | 1 | Reinstall pinned dependencies and run the whole suite | You | `pip install -r requirements.txt -r requirements-dev.txt` then `pytest` | OPEN (never run on your environment) |
-| 2 | PostgreSQL migration and drift check | You | `alembic upgrade head` on a scratch database, then `alembic check` (docs/POSTGRES.md) | OPEN (0019, 0020 untested on PostgreSQL) |
+| 2 | PostgreSQL migration and drift check | You | `alembic upgrade head` on a scratch database, then `alembic check` (docs/POSTGRES.md) | PARTLY DONE: migrations and the backend suite pass on a scratch PostgreSQL 16; still to do on your real host |
 | 3 | Backup and restore drill | You | `pg_dump` / `pg_restore` into a scratch database (docs/BACKUP.md) | OPEN |
 | 4 | Production settings accepted by the app | You | the app starts with `APP_ENV=production` (docs/PRODUCTION.md section 1) | OPEN |
 | 5 | TLS, request-size limit and proxy count set | You (platform) | `TRUSTED_PROXY_COUNT` matches your proxies; HTTPS only (docs/PRODUCTION.md section 3) | OPEN |
@@ -26,6 +26,9 @@ Software gates are proven by tests in this repo. Human gates cannot be proven by
 
 ## Known limits you accept at launch
 - Alerts are not delivered anywhere; a person has to look at the dashboard.
-- No password reset by email, no email verification, no MFA, no single-token revocation (logout revokes all tokens).
+- Password reset by emailed link (B5), email verification (B6a) and opt-in two-factor sign-in (C16) now exist, but email is off until SMTP is configured, and verification does not yet block anything. No single-token revocation (logout revokes all tokens).
 - Throttle counters are per process.
 - The acceptance journey uses a scripted fake LLM and a mock connector.
+
+## C2: real-world checks
+Run `python scripts/preflight.py https://<api> --smoke --two-company --features --check-migrations` and work through `docs/REAL_WORLD_CHECKS.md` on staging before any customer.

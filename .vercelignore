@@ -1,0 +1,11 @@
+frontend
+tests
+docs
+.env
+.github
+alembic
+scripts
+Dockerfile
+docker-compose.yml
+__pycache__
+.pytest_cache

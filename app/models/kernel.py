@@ -51,6 +51,7 @@ class Approval(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     reason: Mapped[Optional[str]] = mapped_column(Text)
+    alert_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)      # B6c: set when the admins were told (or there was no one to tell)
 
     execution: Mapped[ToolExecution] = relationship(back_populates="approvals")
 

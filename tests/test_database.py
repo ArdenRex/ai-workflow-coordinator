@@ -49,7 +49,7 @@ def test_alembic_single_head_and_upgrade_downgrade(tmp_path):
     eng = build_engine(Settings(app_env="test", database_url=url))
     assert "alembic_version" in inspect(eng).get_table_names()
     with eng.connect() as c:
-        assert c.execute(text("select version_num from alembic_version")).scalar() == "0020"
+        assert c.execute(text("select version_num from alembic_version")).scalar() == "0035"
     command.downgrade(cfg, "base")
 
 

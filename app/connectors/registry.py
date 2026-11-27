@@ -14,6 +14,8 @@ from app.connectors.chat.slack import SlackConnector
 from app.connectors.email.gmail import GmailConnector
 from app.connectors.oauth import check_oauth_config, resolve_token_url
 from app.connectors.kit import build_config
+from app.connectors.oauth_variants import (AsanaOAuthConnector, HubSpotOAuthConnector, check_asana_any_config,
+                                           check_hubspot_config, is_oauth)
 from app.connectors.project.asana import AsanaConnector, check_asana_config
 from app.connectors.errors import ConnectorConfigError
 from app.connectors.writes import check_write_flag, write_enabled
@@ -42,6 +44,9 @@ def _aceden(config: Dict[str, Any], secret: str, settings: Settings, **kw) -> Ac
 
 
 def _hubspot(config: Dict[str, Any], secret: str, settings: Settings, **kw) -> HubSpotConnector:
+    if is_oauth(config):
+        return HubSpotOAuthConnector(build_config(config, secret, settings), allow_write=write_enabled(config),
+                                     token_url=resolve_token_url(config, settings), **kw)
     return HubSpotConnector(build_config(config, secret, settings), allow_write=write_enabled(config), **kw)
 
 
@@ -51,6 +56,9 @@ def _slack(config: Dict[str, Any], secret: str, settings: Settings, **kw) -> Sla
 
 def _asana(config: Dict[str, Any], secret: str, settings: Settings, **kw) -> AsanaConnector:
     gid = check_asana_config(config)
+    if is_oauth(config):
+        return AsanaOAuthConnector(build_config(config, secret, settings), workspace_gid=gid,
+                                   token_url=resolve_token_url(config, settings), **kw)
     return AsanaConnector(build_config(config, secret, settings), workspace_gid=gid, **kw)
 
 
@@ -64,10 +72,10 @@ def _google_calendar(config: Dict[str, Any], secret: str, settings: Settings, **
 
 
 SPECS: Dict[str, ConnectorSpec] = {"aceden": ConnectorSpec("aceden", _aceden),
-                                   "hubspot": ConnectorSpec("hubspot", _hubspot, frozenset({"crm"}), check_write_flag),
+                                   "hubspot": ConnectorSpec("hubspot", _hubspot, frozenset({"crm"}), check_hubspot_config),
                                    "slack": ConnectorSpec("slack", _slack, frozenset({"chat"}), check_write_flag),
                                    "asana": ConnectorSpec("asana", _asana, frozenset({"project"}),
-                                                          lambda config: check_asana_config(config)),
+                                                          check_asana_any_config),
                                    "gmail": ConnectorSpec("gmail", _gmail, frozenset({"email"}), check_oauth_config),
                                    "google_calendar": ConnectorSpec("google_calendar", _google_calendar,
                                                                     frozenset({"calendar"}), check_oauth_config)}

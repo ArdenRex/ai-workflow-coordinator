@@ -1,10 +1,37 @@
+import PageHelp from "../components/PageHelp";
+import PlanResults from "../components/PlanResults";
+import { useAuth } from "../auth/AuthContext";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useWorkspace } from "../auth/WorkspaceContext";
-import { DECOMPOSITION_TEXT, headlineOf, hintForError, isActive, newKey, PLAN_LABELS, STEP_LABELS, stepOrder, TONES } from "../plans";
+import { approvalVerdict, DECOMPOSITION_TEXT, headlineOf, hintForError, isActive, isFinished, isWaitingApproval, MAX_AUTO_RESUMES, newKey, PLAN_LABELS, planTitle, RESUME_POLL_MS, STEP_LABELS, stepOrder, TONES } from "../plans";
 
 const when = (s) => (s ? new Date(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`).toLocaleString() : "—");
 const Pill = ({ text, tone }) => <span className={`pill ${tone || ""}`}>{text}</span>;
+
+function QuickTasks({ wsId, templates, onProposal }) {
+  const [busy, setBusy] = useState(""); const [err, setErr] = useState(null); const [info, setInfo] = useState("");
+  async function start(t) {
+    setBusy(t.key); setErr(null); setInfo("");
+    try {
+      const r = await api.createPlan(wsId, t.goal, newKey(), t.key);
+      if (r.decomposition === "planned") onProposal({ goal: t.goal, planId: r.plan.id, steps: r.proposed_steps || [], message: r.message });
+      else setInfo(r.message || DECOMPOSITION_TEXT[r.decomposition] || "No plan was created.");
+    } catch (x) { setErr({ text: x.message, hint: hintForError(x) }); } finally { setBusy(""); }
+  }
+  if (!templates || templates.length === 0) return null;
+  return (
+    <div className="card">
+      <h2>Quick tasks</h2>
+      <p className="hint">One click. You still review the plan before anything runs.</p>
+      <div className="acts" style={{ marginTop: 8, flexWrap: "wrap" }}>
+        {templates.map((t) => <button key={t.key} type="button" className="btn-s" title={t.description} disabled={!!busy} onClick={() => start(t)}>{busy === t.key ? "Planning…" : t.title}</button>)}
+      </div>
+      {err && <div className="msg err" role="alert">{err.text}{err.hint && <div>{err.hint}</div>}</div>}
+      {info && <div className="msg warn" role="status">{info}</div>}
+    </div>
+  );
+}
 
 function Composer({ wsId, onProposal }) {
   const [goal, setGoal] = useState(""); const [busy, setBusy] = useState(false); const [err, setErr] = useState(null); const [info, setInfo] = useState(null);
@@ -32,7 +59,7 @@ function Composer({ wsId, onProposal }) {
 
 function Proposal({ wsId, p, onRan, onDiscard }) {
   const [busy, setBusy] = useState(false); const [err, setErr] = useState("");
-  async function run() { setBusy(true); setErr(""); try { const r = await api.runPlan(wsId, p.planId, p.goal, p.steps); onRan(r.plan); } catch (x) { setErr(x.message); } finally { setBusy(false); } }
+  async function run() { setBusy(true); setErr(""); try { const r = await api.runPlan(wsId, p.planId, p.goal, p.steps); onRan(r.plan, { planId: p.planId, goal: p.goal, steps: p.steps }); } catch (x) { setErr(x.message); } finally { setBusy(false); } }
   async function discard() { setBusy(true); try { await api.cancelPlan(wsId, p.planId); } catch (_) { /* nothing ran; the plan stays queued */ } onDiscard(); }
   return (
     <div className="card">
@@ -52,32 +79,74 @@ function Proposal({ wsId, p, onRan, onDiscard }) {
   );
 }
 
-function PlanDetail({ wsId, planId, initial, onChanged }) {
+function PlanDetail({ wsId, planId, initial, resume, onChanged, onResumeDone }) {
+  const { user } = useAuth();
   const [plan, setPlan] = useState(initial || null); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
-  const load = useCallback(() => api.plan(wsId, planId).then((p) => { setPlan(p); setErr(""); return p; }).catch((x) => setErr(x.message)), [wsId, planId]);
-  useEffect(() => { setPlan(initial || null); load(); }, [load]);
+  const [autoStopped, setAutoStopped] = useState(false);
+  const inflight = useRef(false); const autoResumes = useRef(0);
+  const planRef = useRef(initial || null);       // always the newest plan, so a timer tick never acts on a stale one
+  const update = useCallback((p) => { planRef.current = p; setPlan(p); }, []);
+  const load = useCallback(() => api.plan(wsId, planId).then((p) => { update(p); setErr(""); return p; }).catch((x) => setErr(x.message)), [wsId, planId, update]);
+  useEffect(() => { update(initial || null); load(); }, [load]);
   useEffect(() => {
     if (!plan || !isActive(plan)) return undefined;
     const t = setInterval(() => { load().then((p) => p && !isActive(p) && onChanged()); }, 3000);
     return () => clearInterval(t);
   }, [plan, load, onChanged]);
-  async function cancel() { setBusy(true); try { setPlan(await api.cancelPlan(wsId, planId)); onChanged(); } catch (x) { setErr(x.message); } finally { setBusy(false); } }
+
+  const waiting = isWaitingApproval(plan);
+  const canResume = waiting && !!resume && resume.planId === planId;
+  // Continues the plan with the goal and steps the person reviewed. Safe to call at any time: the server re-checks the
+  // approval and leaves a step waiting if nobody has decided yet.
+  const continueRun = useCallback(async () => {
+    if (!resume || inflight.current || !isWaitingApproval(planRef.current)) return;
+    inflight.current = true; setBusy(true); setErr("");
+    try {
+      const r = await api.runPlan(wsId, planId, resume.goal, resume.steps);
+      update(r.plan);
+      if (!isWaitingApproval(r.plan)) onChanged();
+    } catch (x) { setErr(x.message); } finally { inflight.current = false; setBusy(false); }
+  }, [wsId, planId, resume, onChanged, update]);
+  useEffect(() => {
+    if (!canResume || autoStopped) return undefined;
+    const t = setInterval(async () => {
+      if (inflight.current || !isWaitingApproval(planRef.current)) return;
+      try {
+        const list = await api.approvals(wsId, 200);
+        if (approvalVerdict(planRef.current, list) !== "decided") return;
+        if (autoResumes.current >= MAX_AUTO_RESUMES) { setAutoStopped(true); return; }
+        autoResumes.current += 1;
+        await continueRun();
+      } catch (_) { /* a failed check is retried on the next tick */ }
+    }, RESUME_POLL_MS);
+    return () => clearInterval(t);
+  }, [canResume, autoStopped, wsId, continueRun]);
+  useEffect(() => { if (plan && isFinished(plan) && onResumeDone) onResumeDone(); }, [plan, onResumeDone]);   // the goal text leaves memory once the plan is over
+
+  async function cancel() { setBusy(true); try { update(await api.cancelPlan(wsId, planId)); onChanged(); } catch (x) { setErr(x.message); } finally { setBusy(false); } }
   if (err && !plan) return <div className="msg err" role="alert">{err}</div>;
   if (!plan) return <p className="hint">Loading…</p>;
   const head = headlineOf(plan); const s = plan.summary;
   return (
     <div className="card">
-      <h2>Plan details <Pill text={PLAN_LABELS[head] || head} tone={TONES[head]} /></h2>
+      <h2>{planTitle(plan)} <Pill text={PLAN_LABELS[head] || head} tone={TONES[head]} /></h2>
       <p className="hint">Started {when(plan.started_at || plan.created_at)}{plan.finished_at ? ` · finished ${when(plan.finished_at)}` : ""}</p>
       {s && <p style={{ margin: "8px 0", color: "var(--text-2)" }}>{s.finished_steps} of {s.total_steps} steps finished</p>}
-      {s && s.needs_attention.approvals.length > 0 && <div className="msg warn" role="status">{s.needs_attention.approvals.length} step(s) are waiting for a human approval before they can continue.</div>}
+      {waiting && s && s.needs_attention.approvals.length > 0 && (canResume
+        ? <div className="msg warn" role="status" data-testid="resume-note">{s.needs_attention.approvals.length} step(s) are waiting for a workspace admin to approve.{" "}
+            {autoStopped ? "Automatic continuing stopped after several tries. Press Continue now." : "This plan carries on by itself once they decide. Keep this page open."}</div>
+        : <div className="msg warn" role="status" data-testid="resume-note">{s.needs_attention.approvals.length} step(s) are waiting for a workspace admin to approve. A plan can only carry on from the page where it was started, because your goal is never stored. If you have left that page, cancel this plan and ask again once the approval is decided.</div>)}
       <table className="t"><thead><tr><th>Step</th><th>Agent</th><th>Status</th><th>Detail</th></tr></thead>
         <tbody>{stepOrder(plan.steps).map((st) => (
           <tr key={st.key}><td>{st.key}{st.depends_on.length > 0 && <div className="hint">after {st.depends_on.join(", ")}</div>}</td><td>{st.agent_id}</td>
             <td><Pill text={STEP_LABELS[st.status] || st.status} tone={TONES[st.status]} /></td>
             <td style={{ color: "var(--text-3)" }}>{st.error_code ? st.error_code.replace(/_/g, " ") : st.result && st.result.outcome ? String(st.result.outcome).replace(/_/g, " ") : "—"}</td></tr>))}</tbody></table>
       {err && <div className="msg err" role="alert">{err}</div>}
-      {isActive(plan) && <div className="acts" style={{ marginTop: 12 }}><button className="btn-s danger" disabled={busy || plan.cancel_requested} onClick={cancel}>{plan.cancel_requested ? "Cancelling…" : "Cancel plan"}</button></div>}
+      {isFinished(plan) && s && s.counts && s.counts.succeeded > 0 && user && plan.requested_by === user.id && <PlanResults wsId={wsId} planId={planId} />}
+      {isActive(plan) && (<div className="acts" style={{ marginTop: 12 }}>
+        {canResume && <button className="btn-s" disabled={busy} onClick={() => { autoResumes.current = 0; setAutoStopped(false); continueRun(); }}>{busy ? "Checking…" : "Continue now"}</button>}
+        <button className="btn-s danger" disabled={busy || plan.cancel_requested} onClick={cancel}>{plan.cancel_requested ? "Cancelling…" : "Cancel plan"}</button>
+      </div>)}
     </div>
   );
 }
@@ -85,25 +154,31 @@ function PlanDetail({ wsId, planId, initial, onChanged }) {
 export default function GoalsPage() {
   const { current, can } = useWorkspace();
   const [plans, setPlans] = useState(null); const [err, setErr] = useState("");
+  const [templates, setTemplates] = useState(null);
   const [proposal, setProposal] = useState(null); const [selected, setSelected] = useState(null); const [ran, setRan] = useState(null);
+  const [resume, setResume] = useState(null);      // goal and reviewed steps, in memory only, so a paused plan can carry on
   const load = useCallback(() => api.plans(current.id).then(setPlans).catch((e) => setErr(e.message)), [current.id]);
-  useEffect(() => { setPlans(null); setProposal(null); setSelected(null); load(); }, [load]);
+  useEffect(() => { setPlans(null); setProposal(null); setSelected(null); setResume(null); load(); }, [load]);
+  useEffect(() => { if (can("agent:run")) api.planTemplates(current.id).then(setTemplates).catch(() => setTemplates(null)); }, [current.id]); // eslint-disable-line
+  const clearResume = useCallback(() => setResume(null), []);
   if (!can("agent:run")) return (<><h1>Goals &amp; plans</h1><div className="msg err">Your role in this workspace cannot run plans. Ask a workspace admin.</div></>);
   return (
     <>
       <h1>Goals &amp; plans</h1>
+      <PageHelp id="goals" />
       <p style={{ color: "var(--text-2)" }}>Tell the AI what you want done in <strong>{current.name}</strong>.</p>
+      {!proposal && <QuickTasks wsId={current.id} templates={templates} onProposal={(p) => { setProposal(p); setSelected(null); load(); }} />}
       {!proposal && <Composer wsId={current.id} onProposal={(p) => { setProposal(p); setSelected(null); load(); }} />}
-      {proposal && <Proposal wsId={current.id} p={proposal} onDiscard={() => { setProposal(null); load(); }} onRan={(plan) => { setProposal(null); setRan(plan); setSelected(plan.id); load(); }} />}
-      {selected && <PlanDetail key={selected} wsId={current.id} planId={selected} initial={ran && ran.id === selected ? ran : null} onChanged={load} />}
+      {proposal && <Proposal wsId={current.id} p={proposal} onDiscard={() => { setProposal(null); load(); }} onRan={(plan, data) => { setProposal(null); setRan(plan); setResume(data); setSelected(plan.id); load(); }} />}
+      {selected && <PlanDetail key={selected} wsId={current.id} planId={selected} initial={ran && ran.id === selected ? ran : null} resume={resume} onChanged={load} onResumeDone={clearResume} />}
       <div className="card">
         <h2>Recent plans</h2>
         {err && <div className="msg err">{err}</div>}
         {!plans && !err && <p className="hint">Loading…</p>}
         {plans && (plans.length === 0 ? <p className="hint">No plans yet.</p> : (
-          <table className="t"><thead><tr><th>Created</th><th>Steps</th><th>Status</th><th /></tr></thead>
+          <table className="t"><thead><tr><th>Task</th><th>Created</th><th>Steps</th><th>Status</th><th /></tr></thead>
             <tbody>{plans.map((p) => (
-              <tr key={p.id}><td>{when(p.created_at)}</td><td>{p.step_count}</td><td><Pill text={PLAN_LABELS[p.status] || p.status} tone={TONES[p.status]} /></td>
+              <tr key={p.id}><td>{planTitle(p)}</td><td>{when(p.created_at)}</td><td>{p.step_count}</td><td><Pill text={PLAN_LABELS[p.status] || p.status} tone={TONES[p.status]} /></td>
                 <td><button className="btn-s" onClick={() => { setProposal(null); setSelected(p.id); }}>Open</button></td></tr>))}</tbody></table>))}
       </div>
     </>

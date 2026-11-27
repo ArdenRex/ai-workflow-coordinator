@@ -10,7 +10,7 @@ from app.intelligence.planning import PlanResult, ToolCallPlanner
 from app.intelligence.understanding import MAX_MESSAGE_CHARS, RequestUnderstandingService, ResolvedIntent
 from app.kernel.registry import ToolRegistry
 from app.llm import errors as e
-from app.llm.credentials import workspace_llm
+from app.llm.credentials import ai_source, workspace_llm
 from app.memory.context import memory_provider
 
 router = APIRouter(prefix="/workspaces/{workspace_id}/ai", tags=["ai"])
@@ -27,13 +27,15 @@ def get_tool_registry(request: Request) -> ToolRegistry:
 
 def _http(exc: e.LLMError) -> HTTPException:
     """Generic client-facing errors; details stay in the audit trail and logs."""
+    if isinstance(exc, e.LLMBudgetExceededError):
+        return HTTPException(402, "This workspace has used its monthly AI allowance. An administrator can see the AI usage page")
     if isinstance(exc, e.LLMInputError):
         return HTTPException(422, "The message could not be processed")
     if isinstance(exc, e.LLMRateLimitedError):
         return HTTPException(429, "The AI provider is busy; try again shortly")
     if isinstance(exc, (e.LLMTimeoutError, e.LLMUnavailableError)):
         return HTTPException(503, "The AI provider is temporarily unavailable")
-    return HTTPException(502, "The AI service is not available for this workspace")
+    return HTTPException(502, "The AI is not set up yet. Please contact your workspace administrator")
 
 
 @router.post("/understand", response_model=ResolvedIntent)
@@ -67,3 +69,16 @@ def plan(body: UnderstandRequest, ctx: WorkspaceContext = Depends(require_permis
                 principal, body.message, intent))
     except e.LLMError as exc:
         raise _http(exc)
+
+
+class AIStatus(BaseModel):
+    source: str          # "platform" | "workspace" | "unavailable"
+    ready: bool
+
+
+@router.get("/status", response_model=AIStatus)
+def status(ctx: WorkspaceContext = Depends(require_permission("ai:use")),
+           db: Session = Depends(get_db), settings: Settings = Depends(get_settings)):
+    """Tells the UI whether the AI works out of the box. Config only: no model call, no secrets."""
+    source = ai_source(db, settings, ctx.workspace.id)
+    return AIStatus(source=source, ready=source != "unavailable")

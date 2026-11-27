@@ -56,7 +56,7 @@ class PlanService:
 
     # ---------------------------------------------------------------- create / read
     def create(self, principal: Principal, goal: str, plan: ExecutionPlan, *,
-               idempotency_key: Optional[str] = None) -> PlanRecord:
+               idempotency_key: Optional[str] = None, template_key: Optional[str] = None) -> PlanRecord:
         if principal.agent is not None or not principal.can("agent:run"):
             raise PlanForbiddenError("Not allowed to create plans")
         if not isinstance(goal, str) or not goal.strip():
@@ -73,7 +73,8 @@ class PlanService:
                 return self._replay(existing, principal, goal_digest, digest)
         rec = PlanRecord(workspace_id=principal.workspace_id, requested_by=principal.user_id, status=P.PENDING,
                          goal_digest=goal_digest, goal_chars=len(goal.strip()), plan_digest=digest,
-                         step_count=len(plan.steps), idempotency_key=idempotency_key, cancel_requested=False)
+                         step_count=len(plan.steps), idempotency_key=idempotency_key, cancel_requested=False,
+                         template_key=template_key)
         self.db.add(rec)
         try:
             self.db.flush()

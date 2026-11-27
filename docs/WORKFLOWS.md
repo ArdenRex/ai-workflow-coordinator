@@ -203,3 +203,53 @@ content-free audit over the whole lifecycle, and no echo of rejected input.
 - Event/schedule runs driven by a tick use the workspace's configured model. Stuck-run reporting, retention and intake
   rate limiting belong to Steps 13 and 14.
 
+
+## A7: UI and the scheduler gap
+The frontend "Recurring tasks" page (`frontend/src/pages/RecurringPage.jsx`, helpers in `frontend/src/recurring.js`) uses the 9.6 routes unchanged; no backend, migration or setting change. `tests/test_recurring_ui_contract.py` proves the real API accepts the exact workflow the screen builds for every ready-made task and frequency (and reads the constants from the frontend source so the two cannot drift).
+
+**Open gap (nothing in this repo calls the tick).** Schedules only fire when something calls `POST /workspaces/{id}/workflow-tick`. That route needs a signed-in admin's bearer token, which expires, so an external cron is awkward. Until a server-side ticker exists, an admin presses "Run due tasks now" on the page, and overdue schedules show as "Due". A secure internal ticker (for example a protected cron route or a worker loop that runs as each schedule's owner) is the proper fix and is not built.
+
+## A7b: the scheduler worker (recurring tasks run by themselves)
+
+Before A7b nothing called the scheduler on a timer; tasks only ran when an admin pressed "Run due tasks now". A7b adds a worker process:
+
+    python -m app.workflows.ticker          # loop, one pass every SCHEDULER_INTERVAL_SECONDS (default 60)
+    python -m app.workflows.ticker --once   # one pass and exit (for a platform cron job)
+
+- **Deploy it** as a second service from the same repo and environment as the API (same `DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY` and other secrets), with that start command. On Railway: add a service from the same repo, set the start command, copy the API's variables. It does not run migrations; the API service does. Run exactly one worker per database. `docker-compose.yml` has a `scheduler` service for local use.
+- **No new way in:** it is not a web route, needs no shared secret and no long-lived token, and the API does not import it. It calls the same `Scheduler.tick` the admin button calls.
+- **Authority is unchanged:** every schedule fires and runs as the admin who armed it, with that person's current role read from the database each time. If they were removed or demoted the schedule switches itself off (`owner_unavailable`). Steps still go through agent runs, policy, approvals and audit.
+- **One workspace at a time:** each workspace is served with its own database session and its own model key, so tenants never share a tick. A workspace with no usable model key is skipped for that pass; its tasks stay "Due" and nothing is half-started.
+- **Bounded and resilient:** at most `SCHEDULER_MAX_WORKSPACES` (50) workspaces per pass plus the existing per-tick limits. A failing workspace or pass is logged by exception name only and the loop carries on. SIGINT/SIGTERM stop it cleanly after the current pass. Logs hold counts and fixed codes only.
+- **Not done:** the "Run due tasks now" button remains the manual fallback; the worker still does not run migrations.
+
+### A7b heartbeat: is the worker running?
+
+- After every completed pass (also an idle one) the worker refreshes one row in `scheduler_heartbeats` (migration `0023`): a name, a timestamp and its own interval. No workspace, user or task data. A pass that fails leaves no heartbeat, so a worker that cannot do its job goes quiet.
+- `GET /workspaces/{id}/workflow-scheduler` (needs `agent:run`, read-only) returns `{state, last_beat_at, interval_seconds}`: `running` while the last heartbeat is at most 3 intervals old (`GRACE_PASSES` in `app/models/scheduler.py`), `stale` after that, `never` if the worker has not reported yet. It is one platform-wide heartbeat, the same answer for every workspace.
+- The Recurring tasks page shows it as a status line. If the lookup fails the line is hidden and the page works as before.
+- It proves the worker process is alive and finishing passes, not that every workspace's tasks ran: a workspace without a model key is skipped and its tasks still show "Due".
+
+## Over-budget workspaces (B3)
+Before a workspace is served, the worker checks its monthly AI allowance. If it is used up, the workspace is skipped for that pass (counted as `over_budget` in the pass log) and its tasks stay "Due" until the cap is lifted or the month rolls over. See `docs/AI_USAGE.md`.
+
+## Weekday and time-of-day schedules (C8)
+
+`POST /workspaces/{id}/workflow-schedules` accepts three optional fields together: `weekdays` (0 = Monday ... 6 = Sunday, one to seven different values),
+`time` (`HH:MM`, 24 hour, local) and `timezone` (an IANA name such as `Asia/Karachi`). Give all three or none (422). With none it is the plain interval it always was.
+The workflow still has to declare one schedule trigger; `interval_seconds` names that declared trigger (the Recurring page uses a daily one) and is not used for timing.
+- One schedule per workflow and trigger: arming again with different days, a different time, or none replaces it (the row keeps its id and counters).
+- Times are stored in UTC. A local time that does not exist (clocks jump forward) fires once just after the gap; one that happens twice (clocks go back) fires once, the first time.
+- Missed days are never backfilled: after downtime one run starts, the next slot is the next chosen day after now, and the `missed_slots` count is in the audit event.
+- A run still going when the next slot arrives skips that slot, exactly as interval schedules do.
+- The audit events carry `weekdays`, `time` and `timezone` (settings only, never task content).
+- Needs the `tzdata` package (pinned) so timezone names work on hosts without a system timezone database. Migration 0032 adds three nullable columns and a check that they are set together.
+
+## Run results on the Recurring page (C9)
+
+Each run on the Recurring tasks page has a **What happened?** button. It reads the existing `GET /workflow-runs/{id}` (same role rules as the list: admins see all runs, others only their own) and turns each step's fixed result into one plain sentence. No new route and no migration.
+
+- Used: step status, `outcome` (`executed`, `no_action`, `needs_information`), `tool_id`, `missing_count`, and the fixed `error_code`.
+- Never shown: the `reason` field, because it can hold model-written text. Step results stay content-free by design.
+- Unknown outcomes or codes read as a neutral line ("Finished." / "It did not finish."), never a guess.
+- Details load only when the button is pressed, so the page still makes the same requests as before.

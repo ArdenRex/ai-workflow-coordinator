@@ -3,6 +3,9 @@
     python scripts/preflight.py https://ai-os.example.com                # read-only gates only
     python scripts/preflight.py https://ai-os.example.com --smoke        # also the first-day journey (creates one test user + workspace)
     python scripts/preflight.py https://ai-os.example.com --check-migrations   # also compares the database with the code's migration head
+    python scripts/preflight.py https://ai-os.example.com --two-company  # also proves one company cannot see another's workspace (creates 2 test users)
+    python scripts/preflight.py https://ai-os.example.com --features     # also checks usage, billing, export and scheduler endpoints (creates 1 test user)
+    python scripts/preflight.py https://ai-os.example.com --features --expect-worker   # ...and fails unless the scheduler worker reports "running"
 
 Uses only the standard library. Exit code 0 = every gate passed, 1 = at least one failed.
 Output holds gate names and fixed text only: never a token, password or response body.
@@ -182,13 +185,104 @@ def smoke_journey(http, g: Gates):
     g.run("S6 logout revokes the old token", logout)
 
 
+def _signup(http, label):
+    """Registers and logs in one throwaway user and creates one workspace. Returns (headers, workspace_id) or (None, None)."""
+    email = f"preflight-{label}-{secrets.token_hex(5)}@example.com"
+    pw = "Pf-" + secrets.token_urlsafe(18) + "9!"
+    s1, _, _ = http.request("POST", "/auth/register", body={"email": email, "password": pw})
+    s2, _, b = http.request("POST", "/auth/login", body={"email": email, "password": pw})
+    tok = (_json(b) or {}).get("access_token")
+    if s1 != 201 or s2 != 200 or not tok:
+        return None, None
+    h = {"Authorization": f"Bearer {tok}"}
+    s3, _, b3 = http.request("POST", "/workspaces", h, {"name": f"Preflight {label} {secrets.token_hex(3)}"})
+    return h, (_json(b3) or {}).get("id") if s3 == 201 else None
+
+
+def isolation_gates(http, g: Gates):
+    """Two companies: B must never read, or even confirm, anything of A's. Covers the B-series and C-series endpoints too."""
+    a, wa = _signup(http, "a")
+    b, wb = _signup(http, "b")
+    if not (a and wa and b and wb):
+        g.add("I0 two throwaway companies could be created", False, "register, login or workspace creation failed")
+        return
+    paths = ["", "/approvals?limit=5", "/plans?limit=5", "/monitoring/overview?window_seconds=3600", "/ai-usage", "/billing", "/export", "/workflow-scheduler"]
+
+    def b_blind():
+        bad = []
+        for tail in paths:
+            s, _, body = http.request("GET", f"/workspaces/{wa}{tail}", b)
+            if s not in (403, 404) or wa.encode() in (body or b""):
+                bad.append(tail or "/")
+        return not bad, "company B got an answer other than refused for: " + ", ".join(bad)
+    g.run("I1 company B is refused on every one of company A's workspace endpoints", b_blind)
+
+    def b_cannot_write():
+        s1, _, _ = http.request("PUT", f"/workspaces/{wa}/ai-usage/limit", b, {"monthly_cap_units": 5000})
+        s2, _, _ = http.request("POST", f"/workspaces/{wa}/billing/checkout", b)
+        s3, _, _ = http.request("DELETE", f"/workspaces/{wa}", b, {"password": "x", "confirm_name": "x"})
+        bad = [n for n, st in (("limit", s1), ("checkout", s2), ("delete", s3)) if st not in (403, 404, 422)]
+        return not bad, "company B was not refused when changing: " + ", ".join(bad)
+    g.run("I2 company B cannot change A's limits, start A's checkout or delete A's workspace", b_cannot_write)
+
+    def lists_disjoint():
+        s, _, body = http.request("GET", "/workspaces", b)
+        return s == 200 and wa.encode() not in (body or b""), "company B's workspace list contains company A's id"
+    g.run("I3 company B's workspace list does not contain company A's workspace", lists_disjoint)
+
+    def a_still_fine():
+        s, _, _ = http.request("GET", f"/workspaces/{wa}", a)
+        return s == 200, f"company A could not read its own workspace afterwards ({s})"
+    g.run("I4 company A is unaffected by company B's attempts", a_still_fine)
+
+
+def feature_gates(http, g: Gates, expect_worker: bool = False):
+    """B- and C-series endpoints on a real instance, as a brand-new owner."""
+    h, ws = _signup(http, "f")
+    if not (h and ws):
+        g.add("N0 a throwaway owner and workspace could be created", False, "register, login or workspace creation failed")
+        return
+
+    def usage():
+        s, _, b = http.request("GET", f"/workspaces/{ws}/ai-usage", h)
+        d = _json(b) or {}
+        return s == 200 and d.get("status") in ("ok", "warning", "blocked") and d.get("total_units") == 0, f"ai-usage answered {s} or an unexpected shape"
+    g.run("N1 AI usage loads for a new owner and starts at zero", usage)
+
+    def billing():
+        s, _, b = http.request("GET", f"/workspaces/{ws}/billing", h)
+        d = _json(b) or {}
+        return s == 200 and d.get("plan") in ("free", "paid") and isinstance(d.get("enabled"), bool), f"billing answered {s} or an unexpected shape"
+    g.run("N2 billing state loads and says free or paid", billing)
+
+    def webhook_unsigned():
+        s, _, _ = http.request("POST", "/billing/polar/webhook", {"webhook-id": "x", "webhook-timestamp": "1", "webhook-signature": "v1,AAAA"}, {"type": "subscription.updated"})
+        return s in (401, 503), f"an unsigned billing event was answered {s} (must be 401, or 503 while billing is off)"
+    g.run("N3 the billing webhook refuses an unsigned event", webhook_unsigned)
+
+    def export():
+        s, _, b = http.request("GET", f"/workspaces/{ws}/export", h)
+        txt = (b or b"").decode("utf-8", "ignore").lower()
+        return s == 200 and "password_hash" not in txt and "api_key" not in txt, f"export answered {s} or contains a secret-looking field"
+    g.run("N4 the workspace export works and holds no secret-looking field", export)
+
+    def scheduler():
+        s, _, b = http.request("GET", f"/workspaces/{ws}/workflow-scheduler", h)
+        st = (_json(b) or {}).get("state")
+        if s != 200 or st not in ("running", "stale", "never"):
+            return False, f"scheduler status answered {s}"
+        return (st == "running" or not expect_worker), f"scheduler worker is '{st}', not running: start `python -m app.workflows.ticker` and wait one interval"
+    g.run("N5 the scheduler worker is running" if expect_worker else "N5 the scheduler status endpoint answers", scheduler)
+
+
 def render(g: Gates) -> str:
     lines = ["ACEDEN AI OS preflight", ""]
     for name, ok, detail in g.results:
         lines.append(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f"  -> {detail}"))
     lines += ["", f"{len(g.results) - len(g.failed)} of {len(g.results)} gates passed."]
     lines.append("RESULT: READY" if not g.failed else "RESULT: NOT READY - fix the FAIL lines above")
-    lines.append("Not covered here: a real LLM and connector pass, load testing, an external security review, the PostgreSQL restore drill.")
+    lines.append("Not covered here: a real LLM and connector pass, a real payment, a phone check, load testing, an external security review, the PostgreSQL restore drill.")
+    lines.append("The by-hand part is in docs/REAL_WORLD_CHECKS.md.")
     return "\n".join(lines)
 
 
@@ -196,6 +290,9 @@ def main(argv=None, http=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("url", nargs="?", default="")
     p.add_argument("--smoke", action="store_true", help="also run the first-day journey (creates one test user and workspace)")
+    p.add_argument("--two-company", action="store_true", help="prove company B cannot reach company A (creates two test users and workspaces)")
+    p.add_argument("--features", action="store_true", help="check the usage, billing, export and scheduler endpoints (creates one test user and workspace)")
+    p.add_argument("--expect-worker", action="store_true", help="with --features: fail unless the scheduler worker reports running")
     p.add_argument("--check-migrations", action="store_true", help="compare the database (DATABASE_URL) with the migration head")
     a = p.parse_args(argv)
     if http is None:
@@ -211,6 +308,10 @@ def main(argv=None, http=None) -> int:
         migration_gate(g)
     if a.smoke:
         smoke_journey(http, g)
+    if a.two_company:
+        isolation_gates(http, g)
+    if a.features:
+        feature_gates(http, g, expect_worker=a.expect_worker)
     print(render(g))
     return 1 if g.failed else 0
 

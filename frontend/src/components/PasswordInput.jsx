@@ -62,7 +62,7 @@ export default function PasswordInput({
           padding: 0,
           margin: 0,
           cursor: "pointer",
-          color: visible ? "#ffb199" : "#6b6058",
+          color: visible ? "var(--ember)" : "var(--text-3)",
           display: "flex",
           alignItems: "center",
           lineHeight: 0,
